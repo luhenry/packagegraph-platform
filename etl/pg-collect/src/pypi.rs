@@ -8,7 +8,7 @@ use crate::ntriples::{bnode_id, NTriplesWriter};
 use crate::uris::*;
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Result;
 use std::sync::{Condvar, Mutex};
@@ -50,17 +50,84 @@ pub fn normalize_pypi_name(name: &str) -> String {
     re.replace_all(&base.to_lowercase(), "-").to_string()
 }
 
+/// Which releases, and which of their uploaded files, the collector emits.
+///
+/// The project JSON (`/pypi/<name>/json`) already carries every release and
+/// every file uploaded for it, so none of these modes costs an extra request;
+/// they only trade graph size for coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReleaseFiles {
+    /// Only the latest version, without its files (the historical output).
+    None,
+    /// The latest version and the files uploaded for it.
+    Latest,
+    /// Every release PyPI lists, each with the files uploaded for it.
+    #[default]
+    All,
+}
+
+impl std::str::FromStr for ReleaseFiles {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "latest" => Ok(Self::Latest),
+            "all" => Ok(Self::All),
+            other => Err(format!(
+                "unknown release-files mode '{other}' (expected none, latest or all)"
+            )),
+        }
+    }
+}
+
 pub struct PypiCollector {
     transport: HttpTransport,
     http_cache: Option<HttpCache>,
     cache_ttl_hours: u64,
     base_url: String,
+    release_files: ReleaseFiles,
     pub graph_uri: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PypiProjectResponse {
     info: PypiInfo,
+    /// Files uploaded for the latest version (`info.version`).
+    #[serde(default)]
+    urls: Vec<PypiFile>,
+    /// Every release, keyed by version string, with the files uploaded for
+    /// it. A version can be listed with no files at all.
+    #[serde(default)]
+    releases: BTreeMap<String, Vec<PypiFile>>,
+}
+
+/// One file uploaded to PyPI for a release: a wheel, an sdist, or one of the
+/// legacy formats (egg, wininst, msi, ...).
+#[derive(Debug, Clone, Deserialize)]
+struct PypiFile {
+    filename: String,
+    /// `bdist_wheel`, `sdist`, `bdist_egg`, ...
+    #[serde(default)]
+    packagetype: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    digests: Option<PypiDigests>,
+    #[serde(default)]
+    requires_python: Option<String>,
+    #[serde(default)]
+    yanked: bool,
+    #[serde(default)]
+    yanked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PypiDigests {
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,8 +155,15 @@ impl PypiCollector {
             http_cache: None,
             cache_ttl_hours: 24,
             base_url: "https://pypi.org".to_string(),
+            release_files: ReleaseFiles::default(),
             graph_uri: None,
         }
+    }
+
+    /// Choose which releases and release files are emitted.
+    pub fn with_release_files(mut self, mode: ReleaseFiles) -> Self {
+        self.release_files = mode;
+        self
     }
 
     pub fn with_graph(mut self, graph_uri: Option<String>) -> Self {
@@ -497,7 +571,269 @@ impl PypiCollector {
             Vec::new()
         };
 
+        // Releases and the files uploaded for them.
+        triples += self.emit_releases(writer, response, &canonical, &identity_uri)?;
+
         Ok((triples, dep_names))
+    }
+
+    /// Emit the releases selected by `release_files`, and every file
+    /// uploaded for each of them.
+    ///
+    /// The latest version's package node already carries the full project
+    /// metadata (emitted by the caller); every other release gets the same
+    /// skeleton -- typing, identity, version, distribution -- so "which
+    /// versions of X exist" is answered by `?r pkg:isVersionOf <identity>`.
+    /// Only the latest release's metadata is known, so dependencies,
+    /// classifiers and the like are not repeated on older releases.
+    fn emit_releases(
+        &self,
+        writer: &mut NTriplesWriter,
+        response: &PypiProjectResponse,
+        canonical: &str,
+        identity_uri: &str,
+    ) -> Result<usize> {
+        let latest = response.info.version.as_str();
+        // The latest version's files. `urls` is the authoritative list for
+        // it; `releases` is the fallback when an older payload lacks it.
+        let latest_files: &[PypiFile] = if !response.urls.is_empty() {
+            &response.urls
+        } else {
+            response
+                .releases
+                .get(latest)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        };
+
+        let mut triples = 0;
+        match self.release_files {
+            ReleaseFiles::None => {}
+            ReleaseFiles::Latest => {
+                triples += self.emit_release(
+                    writer,
+                    &response.info.name,
+                    canonical,
+                    identity_uri,
+                    latest,
+                    latest_files,
+                    true,
+                )?;
+            }
+            ReleaseFiles::All => {
+                let mut seen_latest = false;
+                for (version, files) in &response.releases {
+                    let is_latest = version == latest;
+                    seen_latest |= is_latest;
+                    let files = if is_latest { latest_files } else { files };
+                    triples += self.emit_release(
+                        writer,
+                        &response.info.name,
+                        canonical,
+                        identity_uri,
+                        version,
+                        files,
+                        is_latest,
+                    )?;
+                }
+                if !seen_latest {
+                    triples += self.emit_release(
+                        writer,
+                        &response.info.name,
+                        canonical,
+                        identity_uri,
+                        latest,
+                        latest_files,
+                        true,
+                    )?;
+                }
+            }
+        }
+        Ok(triples)
+    }
+
+    /// Emit one release and its files. For the latest release the package
+    /// and version nodes were already written by the caller, so only the
+    /// files are added.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_release(
+        &self,
+        writer: &mut NTriplesWriter,
+        declared_name: &str,
+        canonical: &str,
+        identity_uri: &str,
+        version: &str,
+        files: &[PypiFile],
+        is_latest: bool,
+    ) -> Result<usize> {
+        let rel_uri = package_uri("pypi", "index", "any", canonical, version);
+        let ver_uri = version_uri("pypi", "index", canonical, version);
+        let dist_uri = distro_uri("pypi");
+        let mut triples = 0;
+
+        if !is_latest {
+            writer.write_triple(&rel_uri, RDF_TYPE, &format!("{PKG}Package"))?;
+            writer.write_triple(&rel_uri, RDF_TYPE, &format!("{PYPI}PythonPackage"))?;
+            writer.write_triple(&rel_uri, &format!("{PKG}isVersionOf"), identity_uri)?;
+            writer.write_literal(&rel_uri, &format!("{PKG}packageName"), declared_name)?;
+            writer.write_triple(&ver_uri, RDF_TYPE, &format!("{PKG}Version"))?;
+            writer.write_literal(&ver_uri, &format!("{PKG}versionString"), version)?;
+            writer.write_triple(&rel_uri, &format!("{PKG}hasVersion"), &ver_uri)?;
+            writer.write_triple(&rel_uri, &format!("{PKG}partOfDistribution"), &dist_uri)?;
+            triples += 8;
+        }
+
+        // PyPI yanks per file, but a release is effectively yanked -- hidden
+        // from resolvers -- only when every one of its files is.
+        if !files.is_empty() {
+            let yanked = files.iter().all(|f| f.yanked);
+            writer.write_boolean(&rel_uri, &format!("{PYPI}yanked"), yanked)?;
+            triples += 1;
+        }
+
+        for file in files {
+            triples += self.emit_file(
+                writer,
+                canonical,
+                identity_uri,
+                version,
+                &rel_uri,
+                &ver_uri,
+                file,
+            )?;
+        }
+        Ok(triples)
+    }
+
+    /// Emit one uploaded file (wheel, sdist, ...).
+    ///
+    /// A file is a package in its own right -- it is what pip downloads and
+    /// installs -- so it is typed and linked like one: `pkg:isVersionOf` the
+    /// project identity and `pkg:hasVersion` the same version node as its
+    /// release, so the files of a release are `?f pkg:hasVersion ?v`. Wheels
+    /// are also `pkg:BinaryPackage`s built from the release
+    /// (`pkg:builtFromSource`), which is what carries their platform.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_file(
+        &self,
+        writer: &mut NTriplesWriter,
+        canonical: &str,
+        identity_uri: &str,
+        version: &str,
+        rel_uri: &str,
+        ver_uri: &str,
+        file: &PypiFile,
+    ) -> Result<usize> {
+        let file_uri = distribution_file_uri("pypi", "index", canonical, version, &file.filename);
+        let mut triples = 0;
+
+        let kind = file.packagetype.as_deref().unwrap_or_else(|| {
+            if file.filename.ends_with(".whl") {
+                "bdist_wheel"
+            } else {
+                ""
+            }
+        });
+        let is_wheel = kind == "bdist_wheel";
+        match kind {
+            "bdist_wheel" => {
+                writer.write_triple(&file_uri, RDF_TYPE, &format!("{PYPI}Wheel"))?;
+                writer.write_triple(&file_uri, RDF_TYPE, &format!("{PKG}BinaryPackage"))?;
+                triples += 2;
+            }
+            "sdist" => {
+                writer.write_triple(&file_uri, RDF_TYPE, &format!("{PYPI}Sdist"))?;
+                triples += 1;
+            }
+            // Eggs, Windows installers and the like: still files of the
+            // release, with no more specific class to put them in.
+            _ => {
+                writer.write_triple(&file_uri, RDF_TYPE, &format!("{PKG}Package"))?;
+                triples += 1;
+            }
+        }
+
+        writer.write_literal(&file_uri, RDFS_LABEL, &file.filename)?;
+        writer.write_triple(&file_uri, &format!("{PKG}isVersionOf"), identity_uri)?;
+        writer.write_triple(&file_uri, &format!("{PKG}hasVersion"), ver_uri)?;
+        triples += 3;
+        // No pkg:partOfDistribution: its auto-emitted inverse would make
+        // every file a pkg:hasRelease of the PyPI distribution. The file is
+        // reached through its release, identity and version instead.
+
+        if let Some(url) = &file.url {
+            writer.write_typed_literal(
+                &file_uri,
+                &format!("{PKG}downloadURL"),
+                url,
+                &format!("{XSD}anyURI"),
+            )?;
+            triples += 1;
+        }
+        if let Some(size) = file.size {
+            writer.write_typed_literal(
+                &file_uri,
+                &format!("{PKG}packageSize"),
+                &size.to_string(),
+                &format!("{XSD}long"),
+            )?;
+            triples += 1;
+        }
+        if let Some(sha256) = file.digests.as_ref().and_then(|d| d.sha256.as_deref()) {
+            writer.write_literal(&file_uri, &format!("{PYPI}sha256Digest"), sha256)?;
+            triples += 1;
+        }
+        if let Some(req_python) = file.requires_python.as_deref().filter(|s| !s.is_empty()) {
+            writer.write_literal(&file_uri, &format!("{PYPI}requiresPython"), req_python)?;
+            triples += 1;
+        }
+        writer.write_boolean(&file_uri, &format!("{PYPI}yanked"), file.yanked)?;
+        triples += 1;
+        if file.yanked {
+            if let Some(reason) = file.yanked_reason.as_deref().filter(|s| !s.is_empty()) {
+                writer.write_literal(&file_uri, &format!("{PYPI}yankedReason"), reason)?;
+                triples += 1;
+            }
+        }
+
+        if is_wheel {
+            writer.write_triple(&file_uri, &format!("{PKG}builtFromSource"), rel_uri)?;
+            triples += 1;
+
+            if let Some(tag) = parse_wheel_tag(&file.filename) {
+                writer.write_literal(&file_uri, &format!("{PYPI}wheelTag"), &tag.to_string())?;
+                triples += 1;
+                // A compressed tag set ("manylinux_2_17_x86_64.manylinux2014_x86_64")
+                // names several platforms; each is a target in its own right.
+                for platform in tag.platform.split('.') {
+                    writer.write_literal(
+                        &file_uri,
+                        &format!("{PKG}targetPlatformTag"),
+                        platform,
+                    )?;
+                    triples += 1;
+                }
+                for arch in wheel_architectures(&tag.platform) {
+                    let arch_node = arch_uri(&arch);
+                    // Shared node: typed once per run, not once per wheel.
+                    if writer.write_triple_once(
+                        &arch_node,
+                        RDF_TYPE,
+                        &format!("{PKG}Architecture"),
+                    )? {
+                        triples += 1;
+                    }
+                    writer.write_triple(
+                        &file_uri,
+                        &format!("{PKG}targetArchitecture"),
+                        &arch_node,
+                    )?;
+                    triples += 1;
+                }
+            }
+        }
+
+        Ok(triples)
     }
 
     /// Parse requires_dist and emit dependency triples.
@@ -578,6 +914,118 @@ impl PypiCollector {
     }
 }
 
+/// The compatibility tag of a wheel (PEP 425/427): the python, ABI and
+/// platform parts of `{name}-{version}(-{build})?-{python}-{abi}-{platform}.whl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WheelTag {
+    pub python: String,
+    pub abi: String,
+    pub platform: String,
+}
+
+impl std::fmt::Display for WheelTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}-{}", self.python, self.abi, self.platform)
+    }
+}
+
+/// Parse the compatibility tag out of a wheel filename. The tag is always
+/// the last three dash-separated fields, whether or not a build tag is
+/// present, because names and versions have their dashes escaped to `_`.
+pub fn parse_wheel_tag(filename: &str) -> Option<WheelTag> {
+    let stem = filename.strip_suffix(".whl")?;
+    let mut parts = stem.rsplitn(4, '-');
+    let platform = parts.next()?;
+    let abi = parts.next()?;
+    let python = parts.next()?;
+    // The name-version prefix must still be there.
+    parts.next().filter(|p| !p.is_empty())?;
+    if platform.is_empty() || abi.is_empty() || python.is_empty() {
+        return None;
+    }
+    Some(WheelTag {
+        python: python.to_string(),
+        abi: abi.to_string(),
+        platform: platform.to_string(),
+    })
+}
+
+/// The CPU architectures a wheel's platform tag targets, named the way
+/// `uname -m` (and the RPM, Arch and Alpine collectors) name them, so a
+/// riscv64 wheel joins the riscv64 node every other collector uses.
+///
+/// `any` (pure Python) targets no particular architecture and yields
+/// nothing; a compressed tag set yields the union of its members.
+pub fn wheel_architectures(platform: &str) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for tag in platform.split('.') {
+        for arch in platform_tag_architectures(tag) {
+            out.insert(arch.to_string());
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn platform_tag_architectures(tag: &str) -> Vec<&'static str> {
+    match tag {
+        "any" => return vec![],
+        "win32" => return vec!["i686"],
+        "win_amd64" => return vec!["x86_64"],
+        "win_arm64" => return vec!["aarch64"],
+        "win_ia64" => return vec!["ia64"],
+        _ => {}
+    }
+
+    // macOS: macosx_{major}_{minor}_{arch}, with fat-binary aliases.
+    if let Some(rest) = tag.strip_prefix("macosx_") {
+        let arch = rest.splitn(3, '_').nth(2).unwrap_or("");
+        return match arch {
+            "universal2" => vec!["aarch64", "x86_64"],
+            "intel" => vec!["i686", "x86_64"],
+            "fat64" => vec!["ppc64", "x86_64"],
+            "fat32" | "fat" => vec!["i686", "ppc"],
+            "universal" => vec!["i686", "ppc", "ppc64", "x86_64"],
+            other => normalize_arch(other).into_iter().collect(),
+        };
+    }
+
+    // Linux and the rest: linux_{arch}, manylinux1_{arch},
+    // manylinux2014_{arch}, manylinux_{x}_{y}_{arch}, musllinux_{x}_{y}_{arch},
+    // android_{api}_{arch}, ios_{x}_{y}_{arch}_{sdk}, ... The architecture is
+    // the first suffix that names one.
+    let fields: Vec<&str> = tag.split('_').collect();
+    for start in 1..fields.len() {
+        // Architectures can contain underscores themselves (x86_64,
+        // arm64_v8a), so try the longest candidates first.
+        for end in (start + 1..=fields.len()).rev() {
+            if let Some(arch) = normalize_arch(&fields[start..end].join("_")) {
+                return vec![arch];
+            }
+        }
+    }
+    vec![]
+}
+
+/// Map an architecture spelling found in a platform tag to its `uname -m`
+/// name. Unknown spellings yield `None` rather than a guess.
+fn normalize_arch(arch: &str) -> Option<&'static str> {
+    Some(match arch {
+        "x86_64" | "amd64" => "x86_64",
+        "i386" | "i486" | "i586" | "i686" | "x86" => "i686",
+        "aarch64" | "arm64" | "arm64_v8a" => "aarch64",
+        "armv6l" => "armv6l",
+        "armv7l" | "armv7" | "armeabi_v7a" => "armv7l",
+        "ppc64le" => "ppc64le",
+        "ppc64" => "ppc64",
+        "ppc" => "ppc",
+        "s390x" => "s390x",
+        "riscv64" => "riscv64",
+        "loongarch64" => "loongarch64",
+        "ia64" => "ia64",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,6 +1072,8 @@ mod tests {
                 requires_dist: dep.map(|d| vec![d.to_string()]),
                 classifiers: None,
             },
+            urls: vec![],
+            releases: BTreeMap::new(),
         };
         collector
             .emit_package_triples(&mut writer, &response)
@@ -722,6 +1172,8 @@ mod tests {
                 requires_dist: Some(vec!["charset-normalizer (<4,>=2)".into()]),
                 classifiers: Some(vec!["Development Status :: 5 - Production/Stable".into()]),
             },
+            urls: vec![],
+            releases: BTreeMap::new(),
         };
 
         let (triples, dep_names) = collector
@@ -749,6 +1201,255 @@ mod tests {
             vec!["charset-normalizer"],
             "Should extract dep name"
         );
+    }
+
+    // --- releases and release files ---
+
+    #[test]
+    fn a_wheel_filename_yields_its_compatibility_tag() {
+        let tag = parse_wheel_tag("numpy-2.5.5-cp315-cp315t-musllinux_1_2_x86_64.whl").unwrap();
+        assert_eq!(tag.python, "cp315");
+        assert_eq!(tag.abi, "cp315t");
+        assert_eq!(tag.platform, "musllinux_1_2_x86_64");
+        assert_eq!(tag.to_string(), "cp315-cp315t-musllinux_1_2_x86_64");
+
+        // A build tag sits between the version and the tag; it is not part
+        // of the tag.
+        let tag = parse_wheel_tag("pkg-1.0-1-py3-none-any.whl").unwrap();
+        assert_eq!(tag.to_string(), "py3-none-any");
+
+        // Compressed tag sets stay whole.
+        let tag = parse_wheel_tag(
+            "numpy-2.0.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        )
+        .unwrap();
+        assert_eq!(tag.platform, "manylinux_2_17_x86_64.manylinux2014_x86_64");
+
+        assert_eq!(parse_wheel_tag("numpy-2.5.5.tar.gz"), None);
+        assert_eq!(parse_wheel_tag("py3-none-any.whl"), None);
+    }
+
+    #[test]
+    fn platform_tags_map_to_uname_architectures() {
+        let cases: &[(&str, &[&str])] = &[
+            ("any", &[]),
+            ("manylinux_2_39_riscv64", &["riscv64"]),
+            ("musllinux_1_2_x86_64", &["x86_64"]),
+            ("manylinux2014_aarch64", &["aarch64"]),
+            ("manylinux1_i686", &["i686"]),
+            ("linux_armv7l", &["armv7l"]),
+            ("manylinux_2_17_ppc64le.manylinux2014_ppc64le", &["ppc64le"]),
+            ("manylinux_2_17_s390x", &["s390x"]),
+            ("macosx_11_0_arm64", &["aarch64"]),
+            ("macosx_10_9_x86_64", &["x86_64"]),
+            ("macosx_10_9_universal2", &["aarch64", "x86_64"]),
+            ("win_amd64", &["x86_64"]),
+            ("win32", &["i686"]),
+            ("win_arm64", &["aarch64"]),
+            ("android_24_arm64_v8a", &["aarch64"]),
+            ("ios_13_0_arm64_iphoneos", &["aarch64"]),
+            ("some_unknown_platform", &[]),
+        ];
+        for (platform, want) in cases {
+            assert_eq!(
+                wheel_architectures(platform),
+                want.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                "{platform}"
+            );
+        }
+    }
+
+    const RELEASES_JSON: &str = r#"{
+        "info": {"name": "NumPy", "version": "2.5.5", "summary": null,
+                 "license": null, "home_page": null, "requires_python": ">=3.11",
+                 "requires_dist": null, "classifiers": null},
+        "urls": [
+            {"filename": "numpy-2.5.5-cp315-cp315t-musllinux_1_2_x86_64.whl",
+             "packagetype": "bdist_wheel",
+             "url": "https://files.pythonhosted.org/packages/aa/numpy-2.5.5-cp315-cp315t-musllinux_1_2_x86_64.whl",
+             "size": 12345678, "digests": {"sha256": "abc123", "md5": "ignored"},
+             "requires_python": ">=3.11", "yanked": false, "yanked_reason": null},
+            {"filename": "numpy-2.5.5-cp313-cp313-manylinux_2_39_riscv64.whl",
+             "packagetype": "bdist_wheel",
+             "url": "https://files.pythonhosted.org/packages/bb/numpy-2.5.5-cp313-cp313-manylinux_2_39_riscv64.whl",
+             "size": 9000000, "digests": {"sha256": "def456"},
+             "requires_python": ">=3.11", "yanked": false, "yanked_reason": null},
+            {"filename": "numpy-2.5.5.tar.gz", "packagetype": "sdist",
+             "url": "https://files.pythonhosted.org/packages/cc/numpy-2.5.5.tar.gz",
+             "size": 20000000, "digests": {"sha256": "0123ff"},
+             "requires_python": ">=3.11", "yanked": false, "yanked_reason": null}
+        ],
+        "releases": {
+            "1.0": [],
+            "2.4.0": [
+                {"filename": "numpy-2.4.0-py3-none-any.whl", "packagetype": "bdist_wheel",
+                 "url": "https://files.pythonhosted.org/packages/dd/numpy-2.4.0-py3-none-any.whl",
+                 "size": 10, "digests": {"sha256": "aaaa"}, "requires_python": null,
+                 "yanked": true, "yanked_reason": "broken build"},
+                {"filename": "numpy-2.4.0.win32.exe", "packagetype": "bdist_wininst",
+                 "url": "https://files.pythonhosted.org/packages/ee/numpy-2.4.0.win32.exe",
+                 "size": 20, "digests": {"sha256": "bbbb"}, "requires_python": null,
+                 "yanked": true, "yanked_reason": ""}
+            ],
+            "2.5.5": [
+                {"filename": "numpy-2.5.5.tar.gz", "packagetype": "sdist",
+                 "url": "https://files.pythonhosted.org/packages/cc/numpy-2.5.5.tar.gz",
+                 "size": 20000000, "digests": {"sha256": "0123ff"},
+                 "requires_python": ">=3.11", "yanked": false, "yanked_reason": null}
+            ]
+        }
+    }"#;
+
+    fn emit_releases_json(mode: ReleaseFiles) -> String {
+        let collector = PypiCollector::new().with_release_files(mode);
+        let response: PypiProjectResponse = serde_json::from_str(RELEASES_JSON).unwrap();
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut writer = NTriplesWriter::new(temp_file.reopen().unwrap());
+        collector
+            .emit_package_triples(&mut writer, &response)
+            .unwrap();
+        writer.flush().unwrap();
+        let mut content = String::new();
+        temp_file
+            .reopen()
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        content
+    }
+
+    fn file_uri(version: &str, filename: &str) -> String {
+        format!(
+            "<{}>",
+            distribution_file_uri("pypi", "index", "numpy", version, filename)
+        )
+    }
+
+    fn lines_about<'a>(out: &'a str, subject: &str) -> Vec<&'a str> {
+        out.lines().filter(|l| l.starts_with(subject)).collect()
+    }
+
+    #[test]
+    fn every_release_is_a_version_of_the_project() {
+        let out = emit_releases_json(ReleaseFiles::All);
+        let identity = package_identity_uri("pypi", "index", "any", "numpy");
+        for version in ["1.0", "2.4.0", "2.5.5"] {
+            let rel = package_uri("pypi", "index", "any", "numpy", version);
+            assert!(
+                out.contains(&format!("<{rel}> <{PKG}isVersionOf> <{identity}>")),
+                "release {version} is not linked to the identity:\n{out}"
+            );
+            let ver = version_uri("pypi", "index", "numpy", version);
+            assert!(
+                out.contains(&format!("<{rel}> <{PKG}hasVersion> <{ver}>")),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!("<{ver}> <{PKG}versionString> \"{version}\"")),
+                "{out}"
+            );
+        }
+        // The latest release is not written twice.
+        let latest = package_uri("pypi", "index", "any", "numpy", "2.5.5");
+        let typed = format!("<{latest}> <{RDF_TYPE}> <{PYPI}PythonPackage>");
+        assert_eq!(out.matches(&typed).count(), 1, "{out}");
+    }
+
+    #[test]
+    fn every_uploaded_file_is_emitted_with_its_metadata() {
+        let out = emit_releases_json(ReleaseFiles::All);
+        let name = "numpy-2.5.5-cp315-cp315t-musllinux_1_2_x86_64.whl";
+        let f = file_uri("2.5.5", name);
+        let about = lines_about(&out, &f).join("\n");
+
+        assert!(about.contains(&format!("<{RDF_TYPE}> <{PYPI}Wheel>")), "{about}");
+        assert!(about.contains(&format!("<{RDF_TYPE}> <{PKG}BinaryPackage>")), "{about}");
+        assert!(about.contains(&format!("<{RDFS_LABEL}> \"{name}\"")), "{about}");
+        assert!(about.contains("\"cp315-cp315t-musllinux_1_2_x86_64\""), "{about}");
+        assert!(about.contains(&format!("<{PKG}targetPlatformTag> \"musllinux_1_2_x86_64\"")), "{about}");
+        assert!(about.contains(&format!("<{PKG}targetArchitecture> <{}>", arch_uri("x86_64"))), "{about}");
+        assert!(about.contains(&format!("<{PYPI}sha256Digest> \"abc123\"")), "{about}");
+        assert!(about.contains("\"12345678\"^^<http://www.w3.org/2001/XMLSchema#long>"), "{about}");
+        assert!(about.contains("files.pythonhosted.org"), "{about}");
+        assert!(about.contains(&format!("<{PYPI}yanked> \"false\"")), "{about}");
+        let rel = package_uri("pypi", "index", "any", "numpy", "2.5.5");
+        assert!(about.contains(&format!("<{PKG}builtFromSource> <{rel}>")), "{about}");
+        let ver = version_uri("pypi", "index", "numpy", "2.5.5");
+        assert!(about.contains(&format!("<{PKG}hasVersion> <{ver}>")), "{about}");
+
+        // A riscv64 wheel joins the riscv64 node every collector shares.
+        let rv = file_uri("2.5.5", "numpy-2.5.5-cp313-cp313-manylinux_2_39_riscv64.whl");
+        assert!(
+            out.contains(&format!("{rv} <{PKG}targetArchitecture> <{}>", arch_uri("riscv64"))),
+            "{out}"
+        );
+
+        // The sdist is listed both in `urls` and `releases`, and is written once.
+        let sdist = file_uri("2.5.5", "numpy-2.5.5.tar.gz");
+        assert_eq!(
+            out.matches(&format!("{sdist} <{RDF_TYPE}> <{PYPI}Sdist>")).count(),
+            1,
+            "{out}"
+        );
+        assert!(!lines_about(&out, &sdist).join("\n").contains("targetArchitecture"));
+
+        // Legacy formats are still files of their release.
+        let exe = file_uri("2.4.0", "numpy-2.4.0.win32.exe");
+        assert!(out.contains(&format!("{exe} <{RDF_TYPE}> <{PKG}Package>")), "{out}");
+    }
+
+    #[test]
+    fn yanking_is_recorded_per_file_and_per_release() {
+        let out = emit_releases_json(ReleaseFiles::All);
+        let whl = file_uri("2.4.0", "numpy-2.4.0-py3-none-any.whl");
+        assert!(out.contains(&format!("{whl} <{PYPI}yanked> \"true\"")), "{out}");
+        assert!(out.contains(&format!("{whl} <{PYPI}yankedReason> \"broken build\"")), "{out}");
+        // An empty reason is no reason.
+        let exe = file_uri("2.4.0", "numpy-2.4.0.win32.exe");
+        assert!(!out.contains(&format!("{exe} <{PYPI}yankedReason>")), "{out}");
+
+        // Every file of 2.4.0 is yanked, so the release is.
+        let old = package_uri("pypi", "index", "any", "numpy", "2.4.0");
+        assert!(out.contains(&format!("<{old}> <{PYPI}yanked> \"true\"")), "{out}");
+        let latest = package_uri("pypi", "index", "any", "numpy", "2.5.5");
+        assert!(out.contains(&format!("<{latest}> <{PYPI}yanked> \"false\"")), "{out}");
+        // A release with no files says nothing about yanking.
+        let empty = package_uri("pypi", "index", "any", "numpy", "1.0");
+        assert!(!out.contains(&format!("<{empty}> <{PYPI}yanked>")), "{out}");
+    }
+
+    #[test]
+    fn release_files_mode_limits_what_is_emitted() {
+        let none = emit_releases_json(ReleaseFiles::None);
+        assert!(!none.contains("/d/file/"), "{none}");
+        assert!(!none.contains(&package_uri("pypi", "index", "any", "numpy", "2.4.0")));
+
+        let latest = emit_releases_json(ReleaseFiles::Latest);
+        assert!(latest.contains(&file_uri("2.5.5", "numpy-2.5.5.tar.gz")), "{latest}");
+        assert!(!latest.contains(&package_uri("pypi", "index", "any", "numpy", "2.4.0")));
+        assert!(!latest.contains("numpy-2.4.0"), "{latest}");
+
+        let all = emit_releases_json(ReleaseFiles::All);
+        assert!(all.contains(&file_uri("2.4.0", "numpy-2.4.0-py3-none-any.whl")));
+    }
+
+    #[test]
+    fn release_files_mode_parses_from_the_cli_spelling() {
+        assert_eq!("all".parse::<ReleaseFiles>(), Ok(ReleaseFiles::All));
+        assert_eq!("latest".parse::<ReleaseFiles>(), Ok(ReleaseFiles::Latest));
+        assert_eq!("none".parse::<ReleaseFiles>(), Ok(ReleaseFiles::None));
+        assert!("every".parse::<ReleaseFiles>().is_err());
+        assert_eq!(ReleaseFiles::default(), ReleaseFiles::All);
+    }
+
+    #[test]
+    fn a_payload_without_releases_still_parses() {
+        // Older cached bodies, and the test fixtures above, carry only `info`.
+        let resp: PypiProjectResponse = serde_json::from_str(
+            r#"{"info":{"name":"x","version":"1.0","summary":null,"license":null,"home_page":null,"requires_python":null,"requires_dist":null,"classifiers":null}}"#,
+        )
+        .unwrap();
+        assert!(resp.releases.is_empty() && resp.urls.is_empty());
     }
 
     #[test]
@@ -896,6 +1597,8 @@ mod tests {
                     requires_dist: None,
                     classifiers: None,
                 },
+                urls: vec![],
+                releases: BTreeMap::new(),
             }),
         };
         assert!(

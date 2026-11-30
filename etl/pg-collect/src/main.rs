@@ -290,6 +290,12 @@ enum Commands {
         /// TTL for cached successful responses (hours)
         #[arg(long, default_value = "24")]
         cache_ttl_hours: u64,
+
+        /// Which releases to emit, with the files (wheels, sdists, ...)
+        /// uploaded for each: `all` releases, only the `latest` one, or
+        /// `none` (latest release metadata only, no files)
+        #[arg(long, default_value = "all")]
+        release_files: pg_collect::pypi::ReleaseFiles,
     },
 
     /// Collect Rust crates from crates.io
@@ -1906,6 +1912,7 @@ fn main() {
             output,
             cache_dir,
             cache_ttl_hours,
+            release_files,
         } => {
             eprintln!("=== PackageGraph PyPI Collector ===");
             eprintln!(
@@ -1918,8 +1925,10 @@ fn main() {
             }
             eprintln!();
 
+            eprintln!("Release files: {:?}", release_files);
             let collector = pg_collect::pypi::PypiCollector::new()
                 .with_cache_ttl_hours(cache_ttl_hours)
+                .with_release_files(release_files)
                 .with_graph(graph_uri.clone());
             let collector = match cache_dir {
                 Some(ref cd) => match collector.with_cache(cd) {
@@ -1931,6 +1940,7 @@ fn main() {
                         );
                         pg_collect::pypi::PypiCollector::new()
                             .with_cache_ttl_hours(cache_ttl_hours)
+                            .with_release_files(release_files)
                             .with_graph(graph_uri.clone())
                     }
                 },
