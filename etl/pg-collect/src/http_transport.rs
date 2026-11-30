@@ -274,6 +274,10 @@ const HOST_INTERVALS: &[(&str, Duration)] = &[
     ("api.osv.dev", Duration::from_millis(500)),
     ("access.redhat.com", Duration::from_millis(500)),
     ("koji.fedoraproject.org", Duration::from_millis(500)),
+    // CDN-fronted, read-only JSON APIs: every response is a cacheable object
+    // served from a Fastly edge, so per-request spacing only slows us down.
+    // A 429 still widens the interval through `Retry-After`.
+    ("pypi.org", Duration::ZERO),
 ];
 
 impl Default for HostLimiter {

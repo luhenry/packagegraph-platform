@@ -296,6 +296,15 @@ enum Commands {
         /// `none` (latest release metadata only, no files)
         #[arg(long, default_value = "all")]
         release_files: pg_collect::pypi::ReleaseFiles,
+
+        /// Number of packages fetched in parallel
+        #[arg(long, default_value_t = pg_collect::pypi::DEFAULT_FETCH_THREADS)]
+        threads: usize,
+
+        /// Do not validate cached projects against PyPI's simple index; fall
+        /// back to one (conditional) request per project once its TTL expires
+        #[arg(long)]
+        no_serial_index: bool,
     },
 
     /// Collect Rust crates from crates.io
@@ -1913,6 +1922,8 @@ fn main() {
             cache_dir,
             cache_ttl_hours,
             release_files,
+            threads,
+            no_serial_index,
         } => {
             eprintln!("=== PackageGraph PyPI Collector ===");
             eprintln!(
@@ -1929,6 +1940,8 @@ fn main() {
             let collector = pg_collect::pypi::PypiCollector::new()
                 .with_cache_ttl_hours(cache_ttl_hours)
                 .with_release_files(release_files)
+                .with_threads(threads)
+                .with_serial_index(!no_serial_index)
                 .with_graph(graph_uri.clone());
             let collector = match cache_dir {
                 Some(ref cd) => match collector.with_cache(cd) {
@@ -1941,6 +1954,8 @@ fn main() {
                         pg_collect::pypi::PypiCollector::new()
                             .with_cache_ttl_hours(cache_ttl_hours)
                             .with_release_files(release_files)
+                            .with_threads(threads)
+                            .with_serial_index(!no_serial_index)
                             .with_graph(graph_uri.clone())
                     }
                 },

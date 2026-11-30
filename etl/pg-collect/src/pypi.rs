@@ -11,11 +11,24 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Result;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-/// Number of worker threads used to fetch PyPI packages in parallel.
-const FETCH_THREADS: usize = 8;
+/// Default number of worker threads used to fetch PyPI packages in parallel.
+///
+/// The work is network-bound: the JSON API is served from a CDN, so a request
+/// spends almost all of its time waiting on the wire, not on our CPU.
+pub const DEFAULT_FETCH_THREADS: usize = 32;
+
+/// PEP 503 separator runs, compiled once rather than on every name.
+static NAME_SEPARATORS: once_cell::sync::Lazy<Regex> =
+    once_cell::sync::Lazy::new(|| Regex::new(r"[-_. ]+").unwrap());
+
+/// A `Requires-Dist` entry: base name, optional extras, optional version spec.
+static REQUIRES_DIST: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| {
+    Regex::new(r"^([a-zA-Z0-9._-]+)(?:\[.*?\])?\s*(\(.*\))?").unwrap()
+});
 
 /// Shared BFS state for parallel PyPI collection, guarded by a single mutex.
 ///
@@ -46,8 +59,9 @@ pub fn normalize_pypi_name(name: &str) -> String {
     // Strip extras: everything from first '[' onward
     let base = name.split('[').next().unwrap_or(name).trim();
     // PEP 503: lowercase, then collapse [-_. ]+ runs into single '-'
-    let re = Regex::new(r"[-_. ]+").unwrap();
-    re.replace_all(&base.to_lowercase(), "-").to_string()
+    NAME_SEPARATORS
+        .replace_all(&base.to_lowercase(), "-")
+        .into_owned()
 }
 
 /// Which releases, and which of their uploaded files, the collector emits.
@@ -87,12 +101,48 @@ pub struct PypiCollector {
     cache_ttl_hours: u64,
     base_url: String,
     release_files: ReleaseFiles,
+    threads: usize,
+    serial_index: bool,
+    stats: FetchStats,
     pub graph_uri: Option<String>,
 }
+
+/// Where each package's JSON came from, reported at the end of a run.
+#[derive(Debug, Default)]
+struct FetchStats {
+    /// Cached copy proven current by the simple index: no request at all.
+    serial_hits: AtomicUsize,
+    /// Answered by the cache within its TTL, or revalidated with a 304.
+    cache_hits: AtomicUsize,
+    /// Required a request that returned a body.
+    network: AtomicUsize,
+}
+
+/// `GET /simple/` in the PEP 691 JSON form: every project on PyPI with the
+/// serial of its last change, in one response.
+#[derive(Debug, Deserialize)]
+struct SimpleIndex {
+    projects: Vec<SimpleIndexProject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SimpleIndexProject {
+    name: String,
+    #[serde(rename = "_last-serial")]
+    last_serial: u64,
+}
+
+/// Last-change serial per canonical project name.
+type SerialIndex = HashMap<String, u64>;
 
 #[derive(Debug, Deserialize)]
 struct PypiProjectResponse {
     info: PypiInfo,
+    /// PyPI's change serial for this project when the document was rendered.
+    /// Compared against the simple index to tell whether a cached copy is
+    /// still current without asking PyPI about the project itself.
+    #[serde(default)]
+    last_serial: Option<u64>,
     /// Files uploaded for the latest version (`info.version`).
     #[serde(default)]
     urls: Vec<PypiFile>,
@@ -142,6 +192,12 @@ struct PypiInfo {
     classifiers: Option<Vec<String>>,
 }
 
+/// The per-run fetch context shared by the workers.
+struct Fetchers {
+    cached: Option<CachedFetcher>,
+    serials: Option<SerialIndex>,
+}
+
 /// Outcome of a PyPI package fetch, tracking whether the network was hit.
 struct PypiOutcome {
     was_network_hit: bool,
@@ -156,8 +212,49 @@ impl PypiCollector {
             cache_ttl_hours: 24,
             base_url: "https://pypi.org".to_string(),
             release_files: ReleaseFiles::default(),
+            threads: DEFAULT_FETCH_THREADS,
+            serial_index: true,
+            stats: FetchStats::default(),
             graph_uri: None,
         }
+    }
+
+    /// Whether to validate cached projects against PyPI's simple index
+    /// (one request for the whole run) instead of one request per project.
+    pub fn with_serial_index(mut self, enabled: bool) -> Self {
+        self.serial_index = enabled;
+        self
+    }
+
+    /// Fetch the change serial of every project on PyPI in one request.
+    ///
+    /// A cached project document whose `last_serial` is at least the serial
+    /// listed here describes the project as it is now, so it can be used as
+    /// is, however old the cache entry. Only projects that changed since
+    /// they were cached are asked for again.
+    fn fetch_serial_index(&self) -> std::result::Result<SerialIndex, String> {
+        let url = format!("{}/simple/", self.base_url);
+        let response = self
+            .transport
+            .get_with(
+                &url,
+                &[("Accept", "application/vnd.pypi.simple.v1+json")],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let index: SimpleIndex =
+            serde_json::from_slice(&response.bytes).map_err(|e| e.to_string())?;
+        Ok(index
+            .projects
+            .into_iter()
+            .map(|p| (normalize_pypi_name(&p.name), p.last_serial))
+            .collect())
+    }
+
+    /// Number of parallel fetch workers (at least one).
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
+        self
     }
 
     /// Choose which releases and release files are emitted.
@@ -226,6 +323,27 @@ impl PypiCollector {
             )
         });
 
+        // With a cache, one index request replaces a request per project for
+        // everything that has not changed since it was cached.
+        let serials = if self.http_cache.is_some() && self.serial_index {
+            match self.fetch_serial_index() {
+                Ok(index) => {
+                    eprintln!("Serial index: {} projects", index.len());
+                    Some(index)
+                }
+                Err(e) => {
+                    eprintln!("WARNING: simple index unavailable ({e}), validating by TTL");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let fetchers = Fetchers {
+            cached: cached_fetcher,
+            serials,
+        };
+
         let raw_seeds = read_seed_file(packages_file)?;
         let seeds: Vec<String> = raw_seeds.iter().map(|s| normalize_pypi_name(s)).collect();
         eprintln!("Loaded {} seed packages", seeds.len());
@@ -258,16 +376,16 @@ impl PypiCollector {
         // blocked workers can re-check for work or termination.
         let idle = Condvar::new();
 
-        // Run FETCH_THREADS workers on a dedicated rayon pool. `broadcast`
+        // Run `self.threads` workers on a dedicated rayon pool. `broadcast`
         // blocks until every worker returns, so the closure may borrow
         // `state`, `idle`, `self`, and `cached_fetcher` off the stack.
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(FETCH_THREADS)
+            .num_threads(self.threads)
             .build()
             .map_err(std::io::Error::other)?;
 
         pool.broadcast(|_ctx| {
-            self.fetch_worker(max_depth, max_packages, &cached_fetcher, &state, &idle);
+            self.fetch_worker(max_depth, max_packages, &fetchers, &state, &idle);
         });
 
         let state = state.into_inner().unwrap();
@@ -281,6 +399,13 @@ impl PypiCollector {
             state.total_packages,
             state.visited.len()
         );
+        eprintln!(
+            "Sources: {} current per serial index (no request), {} from cache, {} fetched; {}",
+            self.stats.serial_hits.load(Ordering::Relaxed),
+            self.stats.cache_hits.load(Ordering::Relaxed),
+            self.stats.network.load(Ordering::Relaxed),
+            self.transport.stats()
+        );
         writer.flush()?;
         Ok((state.total_packages, state.total_triples))
     }
@@ -292,7 +417,7 @@ impl PypiCollector {
         &self,
         max_depth: u32,
         max_packages: usize,
-        cached_fetcher: &Option<CachedFetcher>,
+        fetchers: &Fetchers,
         state: &Mutex<CollectState>,
         idle: &Condvar,
     ) {
@@ -342,24 +467,34 @@ impl PypiCollector {
                 (name, depth)
             };
 
-            // ── Fetch outside the lock (the expensive, parallel part) ──
-            let outcome = self.fetch_package(&name, cached_fetcher);
+            // ── Fetch and render outside the lock (the parallel part) ──
+            // Each package is rendered into its own in-memory part, so the
+            // lock only covers appending finished bytes to the output file.
+            let outcome = self.fetch_package_current(&name, fetchers);
+            let rendered = outcome.result.map(|pkg| {
+                let mut part = state.lock().unwrap().writer.part();
+                let emitted = self.emit_package_triples(&mut part, &pkg);
+                (part, emitted)
+            });
 
             // ── Commit results under the lock ──────────────────────────
             {
                 let mut st = state.lock().unwrap();
-                match outcome.result {
-                    Ok(pkg) => {
+                match rendered {
+                    Ok((part, emitted)) => {
                         let st = &mut *st;
-                        match self.emit_package_triples(&mut st.writer, &pkg) {
+                        let committed = emitted.and_then(|(n, deps)| {
+                            let duplicates = st.writer.absorb(part)?;
+                            Ok((n - duplicates, deps))
+                        });
+                        match committed {
                             Ok((pkg_triples, dep_names)) => {
                                 st.total_triples += pkg_triples;
                                 st.total_packages += 1;
 
                                 // Enqueue dependencies if under max_depth
                                 if depth < max_depth {
-                                    for raw_dep in dep_names {
-                                        let dep_name = normalize_pypi_name(&raw_dep);
+                                    for dep_name in dep_names {
                                         if dep_name.is_empty() {
                                             continue;
                                         }
@@ -420,16 +555,84 @@ impl PypiCollector {
         Ok(triples)
     }
 
+    /// Fetch a package, preferring a cached copy the serial index proves
+    /// current, and otherwise going through the cache as usual.
+    fn fetch_package_current(&self, name: &str, fetchers: &Fetchers) -> PypiOutcome {
+        let outcome = match (&fetchers.serials, &self.http_cache) {
+            (Some(serials), Some(cache)) => {
+                match self.cached_if_current(name, serials, cache) {
+                    Some(result) => {
+                        self.stats.serial_hits.fetch_add(1, Ordering::Relaxed);
+                        return PypiOutcome {
+                            was_network_hit: false,
+                            result,
+                        };
+                    }
+                    None if serials.contains_key(name) => {
+                        // Changed since it was cached: a cache entry still
+                        // inside its TTL would hand back the old document.
+                        let refreshing = CachedFetcher::new(
+                            cache.clone(),
+                            Duration::from_secs(3600),
+                            true,
+                        );
+                        self.fetch_package(name, &Some(refreshing))
+                    }
+                    None => self.fetch_package(name, &fetchers.cached),
+                }
+            }
+            _ => self.fetch_package(name, &fetchers.cached),
+        };
+        let counter = if outcome.was_network_hit {
+            &self.stats.network
+        } else {
+            &self.stats.cache_hits
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        outcome
+    }
+
+    /// The cached project document, if the serial index shows nothing has
+    /// changed since it was fetched. A cached 404 stands for as long as the
+    /// index does not list the project.
+    fn cached_if_current(
+        &self,
+        name: &str,
+        serials: &SerialIndex,
+        cache: &HttpCache,
+    ) -> Option<std::result::Result<PypiProjectResponse, FetchError>> {
+        let url = format!("{}/pypi/{}/json", self.base_url, name);
+        let entry = cache.get_stale(&url).ok()??;
+        match (entry.status_code, serials.get(name)) {
+            (200, Some(&current)) => {
+                let pkg: PypiProjectResponse = serde_json::from_slice(&entry.body).ok()?;
+                (pkg.last_serial? >= current).then_some(Ok(pkg))
+            }
+            (404, None) => Some(Err(FetchError::NotFound { url })),
+            _ => None,
+        }
+    }
+
     /// Fetch a package, using CachedFetcher when available.
     /// Returns a FetchOutcome containing was_network_hit and the parsed response or error.
     fn fetch_package(&self, name: &str, cached_fetcher: &Option<CachedFetcher>) -> PypiOutcome {
         let url = format!("{}/pypi/{}/json", self.base_url, name);
         let ttl = Duration::from_secs(self.cache_ttl_hours * 3600);
 
+        // The validator has to parse the body anyway, so keep what it parsed
+        // instead of parsing a multi-megabyte document a second time. The
+        // fetcher returns the body it validated last, so the slot always
+        // holds the parse of the body that comes back.
+        let parsed: std::cell::RefCell<Option<PypiProjectResponse>> =
+            std::cell::RefCell::new(None);
         let pypi_validator = |body: &[u8]| -> std::result::Result<(), String> {
-            serde_json::from_slice::<PypiProjectResponse>(body)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            match serde_json::from_slice::<PypiProjectResponse>(body) {
+                Ok(pkg) => {
+                    *parsed.borrow_mut() = Some(pkg);
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            }
         };
 
         if let Some(fetcher) = cached_fetcher {
@@ -439,13 +642,14 @@ impl PypiCollector {
 
             PypiOutcome {
                 was_network_hit: outcome.was_network_hit,
-                result: outcome.result.and_then(|bytes| {
-                    serde_json::from_slice::<PypiProjectResponse>(&bytes).map_err(|e| {
+                result: outcome.result.and_then(|bytes| match parsed.take() {
+                    Some(pkg) => Ok(pkg),
+                    None => serde_json::from_slice::<PypiProjectResponse>(&bytes).map_err(|e| {
                         FetchError::Parse {
                             url: url.clone(),
                             detail: e.to_string(),
                         }
-                    })
+                    }),
                 }),
             }
         } else {
@@ -480,9 +684,9 @@ impl PypiCollector {
         }
     }
 
-    fn emit_package_triples(
+    fn emit_package_triples<W: std::io::Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         response: &PypiProjectResponse,
     ) -> Result<(usize, Vec<String>)> {
         let info = &response.info;
@@ -586,9 +790,9 @@ impl PypiCollector {
     /// versions of X exist" is answered by `?r pkg:isVersionOf <identity>`.
     /// Only the latest release's metadata is known, so dependencies,
     /// classifiers and the like are not repeated on older releases.
-    fn emit_releases(
+    fn emit_releases<W: std::io::Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         response: &PypiProjectResponse,
         canonical: &str,
         identity_uri: &str,
@@ -656,9 +860,9 @@ impl PypiCollector {
     /// and version nodes were already written by the caller, so only the
     /// files are added.
     #[allow(clippy::too_many_arguments)]
-    fn emit_release(
+    fn emit_release<W: std::io::Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         declared_name: &str,
         canonical: &str,
         identity_uri: &str,
@@ -714,9 +918,9 @@ impl PypiCollector {
     /// are also `pkg:BinaryPackage`s built from the release
     /// (`pkg:builtFromSource`), which is what carries their platform.
     #[allow(clippy::too_many_arguments)]
-    fn emit_file(
+    fn emit_file<W: std::io::Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         canonical: &str,
         identity_uri: &str,
         version: &str,
@@ -838,14 +1042,13 @@ impl PypiCollector {
 
     /// Parse requires_dist and emit dependency triples.
     /// Returns (triple_count, Vec<dep_names>) for spidering.
-    fn parse_requires_dist(
+    fn parse_requires_dist<W: std::io::Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         pkg_uri: &str,
         requires_dist: &[String],
     ) -> Result<(usize, Vec<String>)> {
-        // Captures base name, optional extras, optional version spec
-        let dep_re = Regex::new(r"^([a-zA-Z0-9._-]+)(?:\[.*?\])?\s*(\(.*\))?").unwrap();
+        let dep_re = &*REQUIRES_DIST;
         let mut triples = 0;
         let mut dep_names = Vec::new();
 
@@ -1062,6 +1265,7 @@ mod tests {
         let temp_file = NamedTempFile::new().unwrap();
         let mut writer = NTriplesWriter::new(temp_file.reopen().unwrap());
         let response = PypiProjectResponse {
+            last_serial: None,
             info: PypiInfo {
                 name: name.into(),
                 version: "1.0.0".into(),
@@ -1162,6 +1366,7 @@ mod tests {
         let mut writer = NTriplesWriter::new(temp_file.reopen().unwrap());
 
         let response = PypiProjectResponse {
+            last_serial: None,
             info: PypiInfo {
                 name: "requests".into(),
                 version: "2.31.0".into(),
@@ -1587,6 +1792,7 @@ mod tests {
         let outcome = PypiOutcome {
             was_network_hit: false,
             result: Ok(PypiProjectResponse {
+                last_serial: None,
                 info: PypiInfo {
                     name: "cached-pkg".into(),
                     version: "1.0.0".into(),
@@ -1638,6 +1844,111 @@ mod tests {
             r#"{{"info":{{"name":"{}","version":"{}","summary":null,"license":null,"home_page":null,"requires_python":null,"requires_dist":null,"classifiers":null}}}}"#,
             name, version
         )
+    }
+
+    fn pypi_json_with_serial(name: &str, version: &str, serial: u64) -> String {
+        format!(
+            r#"{{"info":{{"name":"{name}","version":"{version}","summary":null,"license":null,"home_page":null,"requires_python":null,"requires_dist":null,"classifiers":null}},"last_serial":{serial}}}"#
+        )
+    }
+
+    /// A collector whose cache holds `requests` 1.0 at serial 5, with the
+    /// entry already past its TTL.
+    fn collector_with_expired_entry(server: &mockito::Server, tmp: &TempDir) -> PypiCollector {
+        let collector = PypiCollector::new()
+            .with_base_url(&server.url())
+            .with_cache(tmp.path().join("cache").to_str().unwrap())
+            .unwrap();
+        let url = format!("{}/pypi/requests/json", server.url());
+        collector
+            .http_cache
+            .as_ref()
+            .unwrap()
+            .put(
+                &url,
+                pypi_json_with_serial("requests", "1.0", 5).as_bytes(),
+                Some("\"etag-1\""),
+                200,
+                Some(Duration::ZERO),
+            )
+            .unwrap();
+        collector
+    }
+
+    fn fetchers_with_index(collector: &PypiCollector, serial: u64) -> Fetchers {
+        Fetchers {
+            cached: make_cached_fetcher(collector),
+            serials: Some(HashMap::from([("requests".to_string(), serial)])),
+        }
+    }
+
+    #[test]
+    fn an_unchanged_project_is_served_from_cache_without_a_request() {
+        let mut server = mockito::Server::new();
+        let tmp = TempDir::new().unwrap();
+        let collector = collector_with_expired_entry(&server, &tmp);
+        let never = server.mock("GET", "/pypi/requests/json").expect(0).create();
+
+        let fetchers = fetchers_with_index(&collector, 5);
+        let outcome = collector.fetch_package_current("requests", &fetchers);
+
+        assert!(!outcome.was_network_hit);
+        assert_eq!(outcome.result.unwrap().info.version, "1.0");
+        never.assert();
+    }
+
+    #[test]
+    fn a_changed_project_is_fetched_again_even_inside_its_ttl() {
+        let mut server = mockito::Server::new();
+        let tmp = TempDir::new().unwrap();
+        let collector = collector_with_expired_entry(&server, &tmp);
+        // Give the stale entry a long TTL: the index, not the TTL, decides.
+        let url = format!("{}/pypi/requests/json", server.url());
+        collector
+            .http_cache
+            .as_ref()
+            .unwrap()
+            .put(
+                &url,
+                pypi_json_with_serial("requests", "1.0", 5).as_bytes(),
+                Some("\"etag-1\""),
+                200,
+                Some(Duration::from_secs(86400)),
+            )
+            .unwrap();
+        let fresh = server
+            .mock("GET", "/pypi/requests/json")
+            .with_status(200)
+            .with_body(pypi_json_with_serial("requests", "2.0", 7))
+            .expect(1)
+            .create();
+
+        let fetchers = fetchers_with_index(&collector, 7);
+        let outcome = collector.fetch_package_current("requests", &fetchers);
+
+        assert!(outcome.was_network_hit);
+        assert_eq!(outcome.result.unwrap().info.version, "2.0");
+        fresh.assert();
+    }
+
+    #[test]
+    fn the_simple_index_maps_canonical_names_to_serials() {
+        let mut server = mockito::Server::new();
+        let index = server
+            .mock("GET", "/simple/")
+            .match_header("accept", "application/vnd.pypi.simple.v1+json")
+            .with_status(200)
+            .with_body(
+                r#"{"meta":{"_last-serial":9,"api-version":"1.4"},"projects":[{"_last-serial":3,"name":"Typing_Extensions"},{"_last-serial":9,"name":"zope.interface"}]}"#,
+            )
+            .create();
+        let collector = PypiCollector::new().with_base_url(&server.url());
+
+        let serials = collector.fetch_serial_index().unwrap();
+
+        assert_eq!(serials.get("typing-extensions"), Some(&3));
+        assert_eq!(serials.get("zope-interface"), Some(&9));
+        index.assert();
     }
 
     /// Build a CachedFetcher from a collector's stored HttpCache (mirrors collect()).
