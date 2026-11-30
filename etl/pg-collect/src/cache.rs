@@ -218,6 +218,11 @@ impl FileCache {
         })
     }
 
+    /// Change the time-to-live for entries read from now on.
+    pub fn set_ttl(&mut self, ttl: Duration) {
+        self.ttl = ttl;
+    }
+
     /// Get a cached value by key. Returns None if not cached or expired.
     ///
     /// Check order: local file → Minio (if configured).

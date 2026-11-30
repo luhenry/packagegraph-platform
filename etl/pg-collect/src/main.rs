@@ -919,8 +919,35 @@ enum Commands {
     /// Enrich package graph with GitHub VCS metadata, language metrics, and license
     EnrichGithub {
         /// Fuseki SPARQL endpoint URL
-        #[arg(long, required = true)]
-        endpoint: String,
+        #[arg(long, required_unless_present = "from_ntriples")]
+        endpoint: Option<String>,
+
+        /// Read package homepages and maintainers from these N-Triples files
+        /// (`.gz` accepted) instead of querying a SPARQL endpoint
+        #[arg(long, num_args = 1.., conflicts_with = "endpoint")]
+        from_ntriples: Vec<String>,
+
+        /// Requests in flight at once
+        #[arg(long, default_value_t = pg_collect::enrich_github::DEFAULT_CONCURRENCY)]
+        concurrency: usize,
+
+        /// Repositories per GraphQL request (1 disables batching)
+        #[arg(long, default_value_t = pg_collect::enrich_github::DEFAULT_GRAPHQL_BATCH)]
+        graphql_batch: usize,
+
+        /// How long cached repository data is reused (hours)
+        #[arg(long, default_value = "24")]
+        cache_ttl_hours: u64,
+
+        /// How long a cached contributor list is reused before it is
+        /// revalidated with its ETag (hours)
+        #[arg(long, default_value = "24")]
+        contributors_ttl_hours: u64,
+
+        /// At most this many contributor requests per run; past it, cached
+        /// lists are used as they are
+        #[arg(long)]
+        max_contributor_requests: Option<usize>,
 
         /// Output N-Triples file
         #[arg(short, long, required = true)]
@@ -3121,6 +3148,12 @@ fn main() {
         // ─── Enricher Commands ─────────────────────────────────────────
         Commands::EnrichGithub {
             endpoint,
+            from_ntriples,
+            concurrency,
+            graphql_batch,
+            cache_ttl_hours,
+            contributors_ttl_hours,
+            max_contributor_requests,
             output,
             github_token,
             cache_dir,
@@ -3132,7 +3165,16 @@ fn main() {
             load_graph,
         } => {
             eprintln!("=== PackageGraph GitHub Enricher ===");
-            eprintln!("Endpoint: {}", endpoint);
+            let endpoint = endpoint.unwrap_or_default();
+            if from_ntriples.is_empty() {
+                eprintln!("Endpoint: {}", endpoint);
+            } else {
+                eprintln!("Input: {} N-Triples file(s)", from_ntriples.len());
+                if load_graph.is_some() {
+                    eprintln!("Error: --load-graph needs --endpoint");
+                    std::process::exit(1);
+                }
+            }
             eprintln!("Output: {}", output);
             eprintln!();
 
@@ -3171,7 +3213,13 @@ fn main() {
                 auth.clone(),
                 make_backend(),
             )
-            .with_graph(graph_uri.clone());
+            .with_graph(graph_uri.clone())
+            .with_ntriples_inputs(from_ntriples)
+            .with_concurrency(concurrency)
+            .with_graphql_batch(graphql_batch)
+            .with_cache_ttl_hours(cache_ttl_hours)
+            .with_contributors_ttl_hours(contributors_ttl_hours)
+            .with_max_contributor_requests(max_contributor_requests);
 
             // Choose execution mode
             match (max_repos, load_graph) {
