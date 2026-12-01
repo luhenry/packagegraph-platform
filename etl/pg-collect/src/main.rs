@@ -256,9 +256,31 @@ enum Commands {
         #[arg(long)]
         endpoint: Option<String>,
 
+        /// Maximum dependency depth to spider (0 = seed only, no transitive
+        /// deps). Follows `dependencies` and `optionalDependencies`.
+        #[arg(long, default_value = "2")]
+        max_depth: u32,
+
+        /// Maximum total packages to collect (stops spider when reached)
+        #[arg(long, default_value = "5000")]
+        max_packages: usize,
+
         /// Output file path
         #[arg(short, long, required = true)]
         output: String,
+
+        /// Cache directory for HTTP responses
+        #[arg(long)]
+        cache_dir: Option<String>,
+
+        /// TTL for cached successful responses (hours); past it, a cached
+        /// document is revalidated with a conditional request
+        #[arg(long, default_value = "24")]
+        cache_ttl_hours: u64,
+
+        /// Number of packages fetched in parallel
+        #[arg(long, default_value_t = pg_collect::npm::DEFAULT_FETCH_THREADS)]
+        threads: usize,
     },
 
     /// Collect Python packages from pypi.org
@@ -1923,20 +1945,56 @@ fn main() {
         Commands::Npm {
             packages_file,
             endpoint,
+            max_depth,
+            max_packages,
             output,
+            cache_dir,
+            cache_ttl_hours,
+            threads,
         } => {
             eprintln!("=== PackageGraph NPM Collector ===");
+            eprintln!(
+                "Spider: max_depth={}, max_packages={}",
+                max_depth, max_packages
+            );
             eprintln!("Output: {}", output);
+            if let Some(ref cd) = cache_dir {
+                eprintln!("Cache: {} (TTL={}h)", cd, cache_ttl_hours);
+            }
             eprintln!();
 
-            let collector = pg_collect::npm::NpmCollector::new("https://registry.npmjs.org".into())
-                .with_graph(graph_uri.clone());
+            let new_collector = || {
+                pg_collect::npm::NpmCollector::new("https://registry.npmjs.org".into())
+                    .with_cache_ttl_hours(cache_ttl_hours)
+                    .with_threads(threads)
+                    .with_graph(graph_uri.clone())
+            };
+            let collector = match cache_dir {
+                Some(ref cd) => match new_collector().with_cache(cd) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!(
+                            "WARNING: cache init failed for {}: {}, proceeding without cache",
+                            cd, e
+                        );
+                        new_collector()
+                    }
+                },
+                None => new_collector(),
+            };
             if let Some(ref seed) = packages_file {
                 eprintln!("Seed: {}", seed);
-                collector.collect(seed, &output)
+                collector.collect(seed, max_depth, max_packages, &output)
             } else if let Some(ref ep) = endpoint {
                 eprintln!("Mode: auto-discover from Fuseki at {}", ep);
-                collector.collect_discover(ep, &auth, make_backend(), &output)
+                collector.collect_discover(
+                    ep,
+                    &auth,
+                    make_backend(),
+                    max_depth,
+                    max_packages,
+                    &output,
+                )
             } else {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,

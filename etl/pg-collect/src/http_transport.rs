@@ -295,6 +295,7 @@ const HOST_INTERVALS: &[(&str, Duration)] = &[
     // served from a Fastly edge, so per-request spacing only slows us down.
     // A 429 still widens the interval through `Retry-After`.
     ("pypi.org", Duration::ZERO),
+    ("registry.npmjs.org", Duration::ZERO),
 ];
 
 impl Default for HostLimiter {
@@ -1464,10 +1465,7 @@ mod tests {
         }
 
         // Anything unlisted falls back to the default.
-        assert_eq!(
-            limiter.interval_for("registry.npmjs.org"),
-            DEFAULT_RATE_LIMIT
-        );
+        assert_eq!(limiter.interval_for("rubygems.org"), DEFAULT_RATE_LIMIT);
     }
 
     #[test]
