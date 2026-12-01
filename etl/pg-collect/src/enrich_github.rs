@@ -424,6 +424,12 @@ pub struct GitHubEnricher {
     /// rate limit.
     contributors_cache: Option<HttpCache>,
     contributors_ttl: Duration,
+    /// Repository data expires after `cache_ttl` by default; with this set,
+    /// each repository's TTL is spread between it and `cache_ttl`, by a
+    /// hash of the cache key, so the corpus is refreshed a slice per run
+    /// instead of all at once.
+    cache_ttl_min: Option<Duration>,
+    cache_ttl: Duration,
     /// Contributor requests this run may still make; `None` is unlimited.
     contributor_budget: Option<AtomicUsize>,
     stats: EnrichStats,
@@ -482,6 +488,8 @@ impl GitHubEnricher {
             contributors_cache: cache_dir
                 .and_then(|dir| HttpCache::new(dir, "github-contributors").ok()),
             contributors_ttl: Duration::from_secs(24 * 3600),
+            cache_ttl_min: None,
+            cache_ttl: Duration::from_secs(24 * 3600),
             contributor_budget: None,
             stats: EnrichStats::default(),
         }
@@ -502,6 +510,8 @@ impl GitHubEnricher {
             graphql_batch: 1,
             contributors_cache: None,
             contributors_ttl: Duration::from_secs(24 * 3600),
+            cache_ttl_min: None,
+            cache_ttl: Duration::from_secs(24 * 3600),
             contributor_budget: None,
             stats: EnrichStats::default(),
         }
@@ -533,10 +543,29 @@ impl GitHubEnricher {
 
     /// How long GraphQL and REST responses are reused without asking again.
     pub fn with_cache_ttl_hours(mut self, hours: u64) -> Self {
+        self.cache_ttl = Duration::from_secs(hours * 3600);
         if let Some(cache) = self.cache.as_mut() {
-            cache.set_ttl(Duration::from_secs(hours * 3600));
+            cache.set_ttl(self.cache_ttl);
         }
         self
+    }
+
+    /// Spread each repository's TTL between this and the cache TTL.
+    pub fn with_cache_ttl_min_hours(mut self, hours: Option<u64>) -> Self {
+        self.cache_ttl_min = hours.map(|h| Duration::from_secs(h * 3600));
+        self
+    }
+
+    /// The TTL for one cache key: the cache TTL, or a point between the
+    /// minimum and it that is fixed for the key.
+    fn ttl_for(&self, key: &str) -> Duration {
+        let Some(min) = self.cache_ttl_min.filter(|m| *m < self.cache_ttl) else {
+            return self.cache_ttl;
+        };
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(key.as_bytes());
+        let fraction = u16::from_be_bytes([digest[0], digest[1]]) as f64 / u16::MAX as f64;
+        min + (self.cache_ttl - min).mul_f64(fraction)
     }
 
     /// How long a contributor list is reused before it is revalidated.
@@ -756,6 +785,13 @@ impl GitHubEnricher {
                     v.get("errors").map(|e| e.to_string()).unwrap_or_default()
                 );
                 return self.split_batch(repos);
+            }
+            // Splitting a rate-limited batch only multiplies the requests
+            // that are being refused; the transport has already waited out
+            // what GitHub asked for.
+            Err(e) if e.contains("rate limit") => {
+                eprintln!("  GraphQL batch of {} rate limited ({})", repos.len(), e);
+                return repos.iter().map(|_| Err(e.clone())).collect();
             }
             Err(e) => {
                 eprintln!("  GraphQL batch of {} failed ({}), splitting", repos.len(), e);
@@ -1303,7 +1339,7 @@ impl GitHubEnricher {
     }
 
     fn cached_get(&self, url: &str) -> Option<serde_json::Value> {
-        self.cache.as_ref()?.get(url)
+        self.cache.as_ref()?.get_max_age(url, self.ttl_for(url))
     }
 
     fn cache_put(&self, url: &str, data: &serde_json::Value) {
@@ -3061,6 +3097,21 @@ mod tests {
         batch_enricher(&server, input, None).enrich(out.to_str().unwrap()).unwrap();
         batch.assert();
         single.assert();
+    }
+
+
+    #[test]
+    fn spread_ttls_stay_within_bounds_and_differ_by_key() {
+        let e = GitHubEnricher::test_defaults()
+            .with_cache_ttl_hours(28 * 24)
+            .with_cache_ttl_min_hours(Some(7 * 24));
+        let ttls: Vec<Duration> = (0..200).map(|i| e.ttl_for(&format!("graphql:o/r{i}"))).collect();
+        assert!(ttls.iter().all(|t| *t >= Duration::from_secs(7 * 24 * 3600)));
+        assert!(ttls.iter().all(|t| *t <= Duration::from_secs(28 * 24 * 3600)));
+        assert!(ttls.iter().collect::<std::collections::BTreeSet<_>>().len() > 100);
+        assert_eq!(e.ttl_for("graphql:o/r1"), e.ttl_for("graphql:o/r1"));
+        let plain = GitHubEnricher::test_defaults().with_cache_ttl_hours(24);
+        assert_eq!(plain.ttl_for("graphql:o/r1"), Duration::from_secs(24 * 3600));
     }
 
 }

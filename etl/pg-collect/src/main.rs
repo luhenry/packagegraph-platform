@@ -939,6 +939,11 @@ enum Commands {
         #[arg(long, default_value = "24")]
         cache_ttl_hours: u64,
 
+        /// Spread each repository's TTL between this and --cache-ttl-hours,
+        /// so the cache expires a slice at a time rather than all at once
+        #[arg(long)]
+        cache_ttl_min_hours: Option<u64>,
+
         /// How long a cached contributor list is reused before it is
         /// revalidated with its ETag (hours)
         #[arg(long, default_value = "24")]
@@ -3152,6 +3157,7 @@ fn main() {
             concurrency,
             graphql_batch,
             cache_ttl_hours,
+            cache_ttl_min_hours,
             contributors_ttl_hours,
             max_contributor_requests,
             output,
@@ -3218,6 +3224,7 @@ fn main() {
             .with_concurrency(concurrency)
             .with_graphql_batch(graphql_batch)
             .with_cache_ttl_hours(cache_ttl_hours)
+            .with_cache_ttl_min_hours(cache_ttl_min_hours)
             .with_contributors_ttl_hours(contributors_ttl_hours)
             .with_max_contributor_requests(max_contributor_requests);
 
