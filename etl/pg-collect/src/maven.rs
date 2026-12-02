@@ -32,8 +32,11 @@ use std::time::Duration;
 /// answering 200.
 /// Default number of worker threads. Every request is a revalidation round
 /// trip to a CDN, so a worker spends almost all of its time waiting on the
-/// network -- the same reasoning as npm and PyPI.
-pub const DEFAULT_FETCH_THREADS: usize = 32;
+/// network -- the same reasoning as npm and PyPI. Kept at 8 rather than
+/// npm's 32 because Maven Central rate-limits per egress IP (429s with no
+/// Retry-After, escalating to longer blocks), and 32 workers tripped it
+/// from a CI runner.
+pub const DEFAULT_FETCH_THREADS: usize = 8;
 
 pub struct MavenCollector {
     transport: HttpTransport,
