@@ -16,22 +16,25 @@ use std::time::Duration;
 
 /// Collects Maven Central POMs, walking dependencies breadth-first.
 ///
-/// Every request goes through the HTTP cache when one is configured, and every
-/// cached entry is revalidated on every use: the request carries the entry's
-/// ETag in `If-None-Match`, and a 304 serves the cached body. Nothing is
-/// trusted on age alone -- a release POM is immutable, but `maven-metadata.xml`
-/// changes with every publish, and a revalidation that comes back 304 costs
-/// the server almost nothing. Since repeat runs are almost all 304s, requests
-/// are not paced either (see `http_transport::HOST_INTERVALS`); a 429 still
-/// backs off through `Retry-After`.
+/// Every request goes through the HTTP cache when one is configured.
+/// `maven-metadata.xml` changes with every publish, so a cached copy is
+/// revalidated on every use: the request carries its ETag in
+/// `If-None-Match`, and a 304 serves the cached body. A release POM is
+/// immutable -- Central refuses to redeploy a released version -- so once
+/// cached it is served without any request at all. A revalidation is still a
+/// request that counts against Central's per-IP rate limit, so skipping it
+/// for POMs is what keeps a warm run down to one request per root. Only
+/// `-SNAPSHOT` POMs, which do change, and cached 404s are asked again.
+/// Requests are not paced (see `http_transport::HOST_INTERVALS`); a 429
+/// still backs off through `Retry-After`.
 ///
 /// Versions are resolved from `maven-metadata.xml`, the same document Maven
 /// and Gradle read, rather than the `search.maven.org` Solr API: search sends
 /// no ETag, so it could never be revalidated, and it throttles programmatic
 /// use with 403s (1794 of them in one 2148-root run) while repo1 kept
 /// answering 200.
-/// Default number of worker threads. Every request is a revalidation round
-/// trip to a CDN, so a worker spends almost all of its time waiting on the
+/// Default number of worker threads. Every request is a round trip to a CDN,
+/// so a worker spends almost all of its time waiting on the
 /// network -- the same reasoning as npm and PyPI. Kept at 8 rather than
 /// npm's 32 because Maven Central rate-limits per egress IP (429s with no
 /// Retry-After, escalating to longer blocks), and 32 workers tripped it
@@ -481,22 +484,26 @@ impl MavenCollector {
 
     /// GET `url`, through the cache under `namespace` when one is configured.
     ///
-    /// A cached entry is never served on age alone: the fetcher runs in
-    /// refresh mode, so every call goes to the network with the entry's ETag
-    /// and a 304 returns the cached body. Cached 404s carry no ETag and are
-    /// simply asked again. `validate` gates what is cached and returned.
+    /// With `revalidate`, a cached entry is never served on age alone: every
+    /// call goes to the network with the entry's ETag and a 304 returns the
+    /// cached body. Without it, a cached 200 is served with no request (it is
+    /// stored with no expiry). Either way a cached 404 is stored already
+    /// expired, so it is simply asked again. `validate` gates what is cached
+    /// and returned.
     fn fetch_bytes(
         &self,
         url: &str,
         namespace: &str,
+        revalidate: bool,
         validate: &dyn Fn(&[u8]) -> std::result::Result<(), String>,
     ) -> std::result::Result<Vec<u8>, FetchError> {
         if let Some(ref cache) = self.http_cache {
             match cache.sibling(namespace) {
                 Ok(c) => {
-                    // TTLs are irrelevant in refresh mode: nothing is ever
-                    // served as fresh, so every use is a revalidation.
-                    let fetcher = CachedFetcher::new(c, Duration::ZERO, true);
+                    // 200s are stored with no expiry (`ttl: None` below) and
+                    // 404s with a zero TTL, so outside refresh mode a cached
+                    // body is served as-is and a cached 404 is asked again.
+                    let fetcher = CachedFetcher::new(c, Duration::ZERO, revalidate);
                     return fetcher
                         .fetch(url, None, validate, |req_url, etag| {
                             self.transport.get(req_url, etag)
@@ -530,7 +537,7 @@ impl MavenCollector {
                 .map(|_| ())
                 .ok_or_else(|| "maven-metadata.xml has no <release> or <latest>".to_string())
         };
-        let bytes = self.fetch_bytes(&url, "maven-metadata", &validate)?;
+        let bytes = self.fetch_bytes(&url, "maven-metadata", true, &validate)?;
         // The validator has already proven both of these hold.
         let text = std::str::from_utf8(&bytes).map_err(|e| FetchError::Parse {
             url: url.clone(),
@@ -558,8 +565,11 @@ impl MavenCollector {
         version: &str,
     ) -> std::result::Result<PomMetadata, FetchError> {
         let pom_url = self.build_pom_url(group_id, artifact_id, version);
-        let bytes =
-            self.fetch_bytes(&pom_url, "maven-pom", &|body: &[u8]| validate_pom_xml(body))?;
+        // A released POM never changes; only a SNAPSHOT is worth asking about.
+        let revalidate = version.ends_with("-SNAPSHOT");
+        let bytes = self.fetch_bytes(&pom_url, "maven-pom", revalidate, &|body: &[u8]| {
+            validate_pom_xml(body)
+        })?;
         let xml = std::str::from_utf8(&bytes).map_err(|e| FetchError::Parse {
             url: pom_url.clone(),
             detail: e.to_string(),
@@ -5308,7 +5318,7 @@ mod tests {
         assert!(!content.contains("hasUpstreamProject"));
     }
 
-    // ── Revalidation: every cached entry is asked about on every use ──
+    // ── Caching: metadata is revalidated on every use, release POMs never ──
 
     fn revalidating_collector(server: &mockito::Server, cache_dir: &str) -> MavenCollector {
         MavenCollector::new(format!("{}/maven2", server.url()))
@@ -5317,7 +5327,7 @@ mod tests {
     }
 
     #[test]
-    fn every_fetch_revalidates_metadata_and_pom_with_their_etags() {
+    fn metadata_is_revalidated_and_a_cached_pom_is_not_requested_again() {
         let mut server = mockito::Server::new();
         let tmp = tempfile::tempdir().unwrap();
         let meta_path = "/maven2/org/ns/lib/maven-metadata.xml";
@@ -5345,11 +5355,11 @@ mod tests {
             .with_body(make_pom_xml("org.ns", "lib", "1.0", &[]))
             .expect(1)
             .create();
-        let pom_304 = server
+        let pom_again = server
             .mock("GET", pom_path)
-            .match_header("If-None-Match", "\"pom-1\"")
+            .match_header("If-None-Match", mockito::Matcher::Any)
             .with_status(304)
-            .expect(2)
+            .expect(0)
             .create();
 
         let collector = revalidating_collector(&server, tmp.path().to_str().unwrap());
@@ -5361,14 +5371,14 @@ mod tests {
         meta_200.assert();
         meta_304.assert();
         pom_200.assert();
-        pom_304.assert();
+        pom_again.assert();
     }
 
     #[test]
-    fn a_fresh_cache_entry_is_still_revalidated() {
-        // A release POM is cached with no expiry. It is still not served
-        // without asking: the request carries its ETag, and only a 304 lets
-        // the cached body through.
+    fn a_cached_release_pom_is_served_without_a_request() {
+        // A release POM is immutable on Central, so a cached copy is served
+        // as-is: no conditional GET, nothing that counts against the rate
+        // limit.
         let mut server = mockito::Server::new();
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().to_str().unwrap();
@@ -5384,17 +5394,65 @@ mod tests {
             )
             .unwrap();
 
-        let revalidate = server
-            .mock("GET", "/maven2/org/f/lib/1.0/lib-1.0.pom")
-            .match_header("If-None-Match", "\"pom-f\"")
+        let any_request = server
+            .mock("GET", mockito::Matcher::Any)
             .with_status(304)
-            .expect(1)
+            .expect(0)
             .create();
 
         let collector = revalidating_collector(&server, cache_dir);
         let pom = collector.fetch_pom("org.f", "lib", "1.0").unwrap();
         assert_eq!(pom.group_id, "org.f");
+        any_request.assert();
+    }
+
+    #[test]
+    fn a_cached_snapshot_pom_is_still_revalidated() {
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_str().unwrap();
+        let path = "/maven2/org/s/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.pom";
+        let url = format!("{}{}", server.url(), path);
+        HttpCache::new(cache_dir, "maven-pom")
+            .unwrap()
+            .put(
+                &url,
+                make_pom_xml("org.s", "lib", "1.0-SNAPSHOT", &[]).as_bytes(),
+                Some("\"pom-s\""),
+                200,
+                None,
+            )
+            .unwrap();
+
+        let revalidate = server
+            .mock("GET", path)
+            .match_header("If-None-Match", "\"pom-s\"")
+            .with_status(304)
+            .expect(1)
+            .create();
+
+        let collector = revalidating_collector(&server, cache_dir);
+        let pom = collector.fetch_pom("org.s", "lib", "1.0-SNAPSHOT").unwrap();
+        assert_eq!(pom.version, "1.0-SNAPSHOT");
         revalidate.assert();
+    }
+
+    #[test]
+    fn a_missing_pom_is_asked_again() {
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = server
+            .mock("GET", "/maven2/org/gone/lib/1.0/lib-1.0.pom")
+            .with_status(404)
+            .expect(2)
+            .create();
+
+        let collector = revalidating_collector(&server, tmp.path().to_str().unwrap());
+        for _ in 0..2 {
+            let err = collector.fetch_pom("org.gone", "lib", "1.0").unwrap_err();
+            assert!(matches!(err, FetchError::NotFound { .. }), "got: {}", err);
+        }
+        missing.assert();
     }
 
     #[test]

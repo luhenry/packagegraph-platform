@@ -697,12 +697,13 @@ enum Commands {
         #[arg(short, long, required = true)]
         output: String,
 
-        /// Cache directory for HTTP responses. Every cached entry is
-        /// revalidated with its ETag on every use; a 304 serves it.
+        /// Cache directory for HTTP responses. Cached maven-metadata.xml is
+        /// revalidated with its ETag on every use; a cached release POM is
+        /// served without a request.
         #[arg(long)]
         cache_dir: Option<String>,
 
-        /// No effect: Maven revalidates every cached entry on every use.
+        /// No effect: Maven decides per document what to revalidate.
         /// Accepted so existing invocations keep working.
         #[arg(long)]
         cache_refresh: bool,
@@ -2596,7 +2597,7 @@ fn main() {
                     cache_dir.as_ref().and_then(
                         |dir| match pg_collect::http_cache::HttpCache::new(dir, "maven") {
                             Ok(c) => {
-                                eprintln!("Cache: {} (revalidating every entry)", dir);
+                                eprintln!("Cache: {} (revalidating maven-metadata.xml)", dir);
                                 Some(c)
                             }
                             Err(e) => {

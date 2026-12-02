@@ -297,8 +297,8 @@ const HOST_INTERVALS: &[(&str, Duration)] = &[
     ("pypi.org", Duration::ZERO),
     ("registry.npmjs.org", Duration::ZERO),
     // Maven Central: static files behind a CDN, every one carrying an ETag.
-    // The Maven collector revalidates everything it has cached, so a repeat
-    // run is almost all 304s.
+    // The Maven collector serves cached release POMs without a request and
+    // revalidates maven-metadata.xml, so a repeat run is mostly 304s.
     ("repo1.maven.org", Duration::ZERO),
     ("repo.maven.apache.org", Duration::ZERO),
 ];
@@ -797,8 +797,8 @@ mod tests {
 
     #[test]
     fn maven_central_is_not_paced() {
-        // The Maven collector revalidates every cached entry with its ETag,
-        // so pacing would only slow down a run of 304s.
+        // A repeat Maven run is mostly 304s for maven-metadata.xml, so
+        // pacing would only slow it down.
         let limiter = HostLimiter::default();
         assert_eq!(limiter.interval_for("repo1.maven.org"), Duration::ZERO);
         assert_eq!(
