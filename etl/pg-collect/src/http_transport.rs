@@ -296,6 +296,11 @@ const HOST_INTERVALS: &[(&str, Duration)] = &[
     // A 429 still widens the interval through `Retry-After`.
     ("pypi.org", Duration::ZERO),
     ("registry.npmjs.org", Duration::ZERO),
+    // Maven Central: static files behind a CDN, every one carrying an ETag.
+    // The Maven collector revalidates everything it has cached, so a repeat
+    // run is almost all 304s.
+    ("repo1.maven.org", Duration::ZERO),
+    ("repo.maven.apache.org", Duration::ZERO),
 ];
 
 impl Default for HostLimiter {
@@ -787,6 +792,18 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(300),
             "distinct hosts must not serialise, elapsed {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn maven_central_is_not_paced() {
+        // The Maven collector revalidates every cached entry with its ETag,
+        // so pacing would only slow down a run of 304s.
+        let limiter = HostLimiter::default();
+        assert_eq!(limiter.interval_for("repo1.maven.org"), Duration::ZERO);
+        assert_eq!(
+            limiter.interval_for("repo.maven.apache.org"),
+            Duration::ZERO
         );
     }
 

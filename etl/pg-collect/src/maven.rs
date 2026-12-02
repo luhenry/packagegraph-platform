@@ -1,65 +1,42 @@
-use crate::cached_fetch::{CachedFetcher, HttpResponse};
+use crate::cached_fetch::CachedFetcher;
 use crate::emit::rdf::write_package_identity;
 use crate::fetch_error::FetchError;
 use crate::http_cache::HttpCache;
-use crate::http_transport::{HttpTransport, RetryPolicy};
+use crate::http_transport::HttpTransport;
 use crate::maven_version::{classify_version, VersionClass};
 use crate::ntriples::{bnode_id, NTriplesWriter};
 use crate::uris::*;
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Result};
 use std::time::Duration;
 
-/// Whether a search-endpoint failure means "stop using search for this run".
+/// Collects Maven Central POMs, walking dependencies breadth-first.
 ///
-/// `FetchError::is_retryable` is the wrong test here. It covers transport
-/// errors, 429 and 5xx, but `search.maven.org` signals throttling of the
-/// legacy `solrsearch` endpoint with **403** -- observed 1794 times in one
-/// run against 2148 roots. Because 403 is not retryable the breaker never
-/// tripped, so every remaining root kept querying a search API that had
-/// already cut us off, and the metadata.xml fallback the breaker exists to
-/// reach was never engaged -- while repo1 answered 200 throughout.
+/// Every request goes through the HTTP cache when one is configured, and every
+/// cached entry is revalidated on every use: the request carries the entry's
+/// ETag in `If-None-Match`, and a 304 serves the cached body. Nothing is
+/// trusted on age alone -- a release POM is immutable, but `maven-metadata.xml`
+/// changes with every publish, and a revalidation that comes back 304 costs
+/// the server almost nothing. Since repeat runs are almost all 304s, requests
+/// are not paced either (see `http_transport::HOST_INTERVALS`); a 429 still
+/// backs off through `Retry-After`.
 ///
-/// 401 is included for the same reason: it is the endpoint refusing us, not
-/// a statement about the coordinate. 404 stays excluded -- that is the
-/// coordinate genuinely not being indexed, and metadata.xml would 404 too.
-fn search_endpoint_is_refusing(e: &FetchError) -> bool {
-    match e {
-        FetchError::HttpStatus { status, .. } => {
-            *status == 403 || *status == 401 || *status == 429 || *status >= 500
-        }
-        other => other.is_retryable(),
-    }
-}
-
+/// Versions are resolved from `maven-metadata.xml`, the same document Maven
+/// and Gradle read, rather than the `search.maven.org` Solr API: search sends
+/// no ETag, so it could never be revalidated, and it throttles programmatic
+/// use with 403s (1794 of them in one 2148-root run) while repo1 kept
+/// answering 200.
 pub struct MavenCollector {
     transport: HttpTransport,
-    /// Fewer attempts for the search API, so the circuit breaker trips and
-    /// falls back to maven-metadata.xml promptly instead of burning the
-    /// full budget on an endpoint that is already known to rate-limit.
-    search_transport: HttpTransport,
-    search_base: String,
     repo_base: String,
     http_cache: Option<HttpCache>,
-    refresh: bool,
     pub max_depth: u32,
     pub max_roots: usize,
     pub max_packages: usize,
-    pub delay_ms: u64,
     pub graph_uri: Option<String>,
-    // Circuit breaker: once the search API fails at the transport level
-    // (DNS/TLS/connection/timeout) once in this run, skip straight to the
-    // maven-metadata.xml fallback for every subsequent lookup instead of
-    // re-paying the full retry+timeout cost per package. Observed in
-    // production 2026-09-10: a single hung search request can cost up to
-    // the client's 60s timeout, and a 2000+ package run repeating that
-    // per package is not tolerable. `Cell`, not `AtomicBool`: maven.rs's
-    // traversal is sequential, no threads.
-    search_unavailable: std::cell::Cell<bool>,
 }
 
 /// Check whether a URL points to Maven Central over HTTPS.
@@ -78,29 +55,12 @@ pub fn is_maven_central(url: &str) -> bool {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct SearchResponse {
-    response: SearchResponseBody,
-}
-
-#[derive(Debug, Deserialize)]
-struct SearchResponseBody {
-    #[serde(default)]
-    docs: Vec<SearchDoc>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SearchDoc {
-    #[serde(rename = "latestVersion")]
-    latest_version: String,
-}
-
 /// A root coordinate to collect, with an optionally pinned version.
 ///
 /// `version: None` means "resolve the newest version at collection time"
-/// (via the search API, falling back to `maven-metadata.xml`).
+/// (from `maven-metadata.xml`).
 /// `version: Some(v)` pins the exact version and skips version resolution
-/// altogether -- no search or metadata request is issued for that root.
+/// altogether -- no metadata request is issued for that root.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MavenSeed {
     pub group_id: String,
@@ -214,23 +174,15 @@ pub(crate) struct ResolvedDependency {
 }
 
 impl MavenCollector {
-    pub fn new(search_base: String, repo_base: String) -> Self {
+    pub fn new(repo_base: String) -> Self {
         Self {
             transport: HttpTransport::new(),
-            search_transport: HttpTransport::new().with_policy(RetryPolicy {
-                max_attempts: 3,
-                ..RetryPolicy::default()
-            }),
-            search_base,
             repo_base,
             http_cache: None,
-            refresh: false,
             max_depth: 3,
             max_roots: 10_000,
             max_packages: 5_000,
-            delay_ms: 500,
             graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
         }
     }
 
@@ -239,7 +191,7 @@ impl MavenCollector {
         self
     }
 
-    /// Enable HTTP caching for search and POM requests.
+    /// Enable HTTP caching for `maven-metadata.xml` and POM requests.
     pub fn with_cache(mut self, cache_dir: &str) -> std::result::Result<Self, std::io::Error> {
         self.http_cache = Some(HttpCache::new(cache_dir, "maven")?);
         Ok(self)
@@ -248,12 +200,6 @@ impl MavenCollector {
     /// Set a pre-built cache instance directly (avoids move issues in callers).
     pub fn set_cache(&mut self, cache: HttpCache) {
         self.http_cache = Some(cache);
-    }
-
-    /// Set cache-refresh mode (bypass fresh cache, force network).
-    pub fn with_refresh(mut self, refresh: bool) -> Self {
-        self.refresh = refresh;
-        self
     }
 
     pub fn collect_discover(
@@ -311,179 +257,78 @@ impl MavenCollector {
         Ok(triples)
     }
 
-    /// Orchestrator: get latest version via search API, then fetch POM.
-    ///
-    /// Returns `Ok((PomMetadata, was_network_hit))` on success, or
-    /// `Err((FetchError, was_network_hit))` on failure -- the bool is
-    /// always available so the caller can apply a courtesy delay even
-    /// on failed network requests.
+    /// Resolve the newest version, then fetch its POM.
     #[allow(dead_code)] // used by tests
-    fn fetch_artifact_with_retry(
+    fn fetch_artifact(
         &self,
         group_id: &str,
         artifact_id: &str,
-        base_delay_ms: &mut u64,
-    ) -> std::result::Result<(PomMetadata, bool), (FetchError, bool)> {
-        let mut any_network_hit = false;
-
-        // Step 1: get latest version (cached separately)
-        let (version, search_hit) = self
-            .get_latest_version(group_id, artifact_id, base_delay_ms)
-            .map_err(|(e, hit)| {
-                any_network_hit |= hit;
-                (e, any_network_hit)
-            })?;
-        any_network_hit |= search_hit;
-
-        // Step 2: fetch POM (cached separately)
-        let (pom, pom_hit) = self
-            .fetch_pom(group_id, artifact_id, &version, base_delay_ms)
-            .map_err(|(e, hit)| {
-                any_network_hit |= hit;
-                (e, any_network_hit)
-            })?;
-        any_network_hit |= pom_hit;
-
-        Ok((pom, any_network_hit))
+    ) -> std::result::Result<PomMetadata, FetchError> {
+        let version = self.get_latest_version(group_id, artifact_id)?;
+        self.fetch_pom(group_id, artifact_id, &version)
     }
 
-    /// Fetch latest version from the Maven search API, falling back to
-    /// `maven-metadata.xml` (read directly from the repository, the same
-    /// mechanism every real Maven/Gradle build uses to resolve "latest")
-    /// when the search API is unreachable at the transport level.
+    /// GET `url`, through the cache under `namespace` when one is configured.
     ///
-    /// Observed in production 2026-09-10: `search.maven.org` (a Solr
-    /// index meant for human search, not programmatic resolution) went
-    /// unreachable for several hours while `repo1.maven.org` (the actual
-    /// artifact CDN, used by every build tool) stayed healthy throughout
-    /// -- confirmed live via direct `curl` before writing this fallback.
-    /// The fallback triggers on any signal that search is refusing us --
-    /// see `search_endpoint_is_refusing`, which is deliberately *not*
-    /// `FetchError::is_retryable()`.
-    ///
-    /// A legitimate 404 (`FetchError::NotFound`) means the coordinate doesn't
-    /// exist and metadata.xml would 404 too, so there's no reason to double
-    /// the request -- nor to disable search for every later package.
+    /// A cached entry is never served on age alone: the fetcher runs in
+    /// refresh mode, so every call goes to the network with the entry's ETag
+    /// and a 304 returns the cached body. Cached 404s carry no ETag and are
+    /// simply asked again. `validate` gates what is cached and returned.
+    fn fetch_bytes(
+        &self,
+        url: &str,
+        namespace: &str,
+        validate: &dyn Fn(&[u8]) -> std::result::Result<(), String>,
+    ) -> std::result::Result<Vec<u8>, FetchError> {
+        if let Some(ref cache) = self.http_cache {
+            match cache.sibling(namespace) {
+                Ok(c) => {
+                    // TTLs are irrelevant in refresh mode: nothing is ever
+                    // served as fresh, so every use is a revalidation.
+                    let fetcher = CachedFetcher::new(c, Duration::ZERO, true);
+                    return fetcher
+                        .fetch(url, None, validate, |req_url, etag| {
+                            self.transport.get(req_url, etag)
+                        })
+                        .result;
+                }
+                Err(e) => eprintln!(
+                    "  WARNING: {} cache init failed: {}, proceeding without cache",
+                    namespace, e
+                ),
+            }
+        }
+        let bytes = self.transport.get(url, None)?.bytes;
+        validate(&bytes).map_err(|detail| FetchError::InvalidResponse {
+            url: url.to_string(),
+            detail,
+        })?;
+        Ok(bytes)
+    }
+
+    /// Newest version of `group_id:artifact_id`, from `maven-metadata.xml`.
     fn get_latest_version(
         &self,
         group_id: &str,
         artifact_id: &str,
-        base_delay_ms: &mut u64,
-    ) -> std::result::Result<(String, bool), (FetchError, bool)> {
-        if self.search_unavailable.get() {
-            return self.get_latest_version_via_metadata(group_id, artifact_id, base_delay_ms);
-        }
-
-        let result = self.get_latest_version_via_search(group_id, artifact_id, base_delay_ms);
-        if let Err((e, hit)) = &result {
-            if search_endpoint_is_refusing(e) {
-                eprintln!(
-                    "  Search API unusable ({e}) for {}:{}, falling back to maven-metadata.xml \
-                     (and skipping the search API for the rest of this run)",
-                    group_id, artifact_id
-                );
-                self.search_unavailable.set(true);
-                let fallback =
-                    self.get_latest_version_via_metadata(group_id, artifact_id, base_delay_ms);
-                return fallback.map(|(version, fallback_hit)| (version, *hit || fallback_hit));
-            }
-        }
-        result
-    }
-
-    /// Fetch latest version from the Maven search API.
-    /// Returns `Ok((version_string, was_network_hit))` or `Err((FetchError, was_network_hit))`.
-    fn get_latest_version_via_search(
-        &self,
-        group_id: &str,
-        artifact_id: &str,
-        base_delay_ms: &mut u64,
-    ) -> std::result::Result<(String, bool), (FetchError, bool)> {
-        let query = format!("g:{}+AND+a:{}", group_id, artifact_id);
-        let url = format!(
-            "{}/solrsearch/select?q={}&rows=1&wt=json",
-            self.search_base, query
-        );
-
-        // Validator accepts all structurally valid JSON. Semantic checks
-        // (empty docs, empty latestVersion) happen in parse_search_version().
-        let search_validator =
-            |body: &[u8]| -> std::result::Result<(), String> { validate_search_json(body) };
-
-        let (bytes, was_hit) = if let Some(ref cache) = self.http_cache {
-            let search_cache = match cache.sibling("maven-search") {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!(
-                        "  WARNING: search cache init failed: {}, proceeding without cache",
-                        e
-                    );
-                    return self.get_latest_version_direct(
-                        group_id,
-                        artifact_id,
-                        &url,
-                        base_delay_ms,
-                    );
-                }
-            };
-            let neg_ttl = Duration::from_secs(6 * 3600);
-            let fetcher = CachedFetcher::new(search_cache, neg_ttl, self.refresh);
-            let outcome = fetcher.fetch(
-                &url,
-                Some(Duration::from_secs(24 * 3600)), // search TTL: 24h
-                &search_validator,
-                |req_url, etag| self.http_get_with_retry(req_url, etag, base_delay_ms, 3),
-            );
-            let hit = outcome.was_network_hit;
-            match outcome.result {
-                Ok(b) => (b, hit),
-                Err(e) => return Err((e, hit)),
-            }
-        } else {
-            self.direct_fetch_with_retry(&url, base_delay_ms, 3)
-                .map_err(|e| (e, true))?
-        };
-
-        // Semantic check: empty docs → negative-cache as 404 with 6h TTL.
-        // Empty latestVersion → InvalidResponse, NOT cached.
-        self.parse_search_version_with_cache(group_id, artifact_id, &url, &bytes, was_hit)
-    }
-
-    /// Fallback path for `get_latest_version`: read `maven-metadata.xml`
-    /// directly from the repository instead of querying the Solr search
-    /// API. Not wired into the HTTP cache -- this only runs when the
-    /// search API is already down, so there's no steady-state cost to
-    /// justify the extra cache-plumbing complexity, and once a version is
-    /// resolved the POM fetch step still benefits from its own cache.
-    fn get_latest_version_via_metadata(
-        &self,
-        group_id: &str,
-        artifact_id: &str,
-        base_delay_ms: &mut u64,
-    ) -> std::result::Result<(String, bool), (FetchError, bool)> {
+    ) -> std::result::Result<String, FetchError> {
         let url = self.build_metadata_url(group_id, artifact_id);
-        let (bytes, was_hit) = self
-            .direct_fetch_with_retry(&url, base_delay_ms, 3)
-            .map_err(|e| (e, true))?;
-        let text = std::str::from_utf8(&bytes).map_err(|e| {
-            (
-                FetchError::Parse {
-                    url: url.clone(),
-                    detail: e.to_string(),
-                },
-                was_hit,
-            )
+        let validate = |body: &[u8]| -> std::result::Result<(), String> {
+            let text = std::str::from_utf8(body).map_err(|e| format!("non-UTF8: {}", e))?;
+            parse_metadata_version(text)
+                .map(|_| ())
+                .ok_or_else(|| "maven-metadata.xml has no <release> or <latest>".to_string())
+        };
+        let bytes = self.fetch_bytes(&url, "maven-metadata", &validate)?;
+        // The validator has already proven both of these hold.
+        let text = std::str::from_utf8(&bytes).map_err(|e| FetchError::Parse {
+            url: url.clone(),
+            detail: e.to_string(),
         })?;
-        match parse_metadata_version(text) {
-            Some(version) => Ok((version, was_hit)),
-            None => Err((
-                FetchError::InvalidResponse {
-                    url,
-                    detail: "maven-metadata.xml has no <release> or <latest>".into(),
-                },
-                was_hit,
-            )),
-        }
+        parse_metadata_version(text).ok_or(FetchError::InvalidResponse {
+            url,
+            detail: "maven-metadata.xml has no <release> or <latest>".into(),
+        })
     }
 
     fn build_metadata_url(&self, group_id: &str, artifact_id: &str) -> String {
@@ -494,299 +339,25 @@ impl MavenCollector {
         )
     }
 
-    /// Direct search fetch without cache (shared by no-cache path and cache-init fallback).
-    fn get_latest_version_direct(
-        &self,
-        group_id: &str,
-        artifact_id: &str,
-        url: &str,
-        base_delay_ms: &mut u64,
-    ) -> std::result::Result<(String, bool), (FetchError, bool)> {
-        let (bytes, was_hit) = self
-            .direct_fetch_with_retry(url, base_delay_ms, 3)
-            .map_err(|e| (e, true))?;
-        self.parse_search_version(group_id, artifact_id, url, &bytes, was_hit)
-    }
-
-    /// Parse a search response and extract the latest version.
-    ///
-    /// Distinguishes two error cases:
-    /// - Empty docs → `FetchError::NotFound` (legitimate "not found")
-    /// - Empty `latestVersion` → `FetchError::InvalidResponse` (malformed)
-    fn parse_search_version(
-        &self,
-        group_id: &str,
-        artifact_id: &str,
-        url: &str,
-        bytes: &[u8],
-        was_hit: bool,
-    ) -> std::result::Result<(String, bool), (FetchError, bool)> {
-        let text = std::str::from_utf8(bytes).map_err(|e| {
-            (
-                FetchError::Parse {
-                    url: url.to_string(),
-                    detail: e.to_string(),
-                },
-                was_hit,
-            )
-        })?;
-        let resp: SearchResponse = serde_json::from_str(text).map_err(|e| {
-            (
-                FetchError::Parse {
-                    url: url.to_string(),
-                    detail: e.to_string(),
-                },
-                was_hit,
-            )
-        })?;
-
-        if resp.response.docs.is_empty() {
-            // Legitimate not-found
-            return Err((
-                FetchError::NotFound {
-                    url: format!("{}:{}", group_id, artifact_id),
-                },
-                was_hit,
-            ));
-        }
-
-        let version = &resp.response.docs[0].latest_version;
-        if version.is_empty() {
-            // Malformed result — NOT cached as negative
-            return Err((
-                FetchError::InvalidResponse {
-                    url: url.to_string(),
-                    detail: "search result doc has empty latestVersion".into(),
-                },
-                was_hit,
-            ));
-        }
-
-        Ok((version.clone(), was_hit))
-    }
-
-    /// Parse search version with negative caching for empty docs.
-    ///
-    /// Called from the cached path. Empty docs are cached as 404 with 6h
-    /// negative TTL so repeated lookups of missing coordinates don't hit
-    /// the search API. Empty latestVersion is NOT negative-cached.
-    fn parse_search_version_with_cache(
-        &self,
-        group_id: &str,
-        artifact_id: &str,
-        url: &str,
-        bytes: &[u8],
-        was_hit: bool,
-    ) -> std::result::Result<(String, bool), (FetchError, bool)> {
-        let result = self.parse_search_version(group_id, artifact_id, url, bytes, was_hit);
-
-        // On empty-docs NotFound, overwrite the cached 200 with a 404
-        // entry using 6h negative TTL so subsequent lookups are served
-        // from cache without hitting the search API.
-        if let Err((FetchError::NotFound { .. }, hit)) = &result {
-            if *hit {
-                if let Some(ref cache) = self.http_cache {
-                    match cache.sibling("maven-search") {
-                        Ok(neg_cache) => {
-                            let neg_ttl = Duration::from_secs(6 * 3600);
-                            if let Err(e) = neg_cache.put(url, b"", None, 404, Some(neg_ttl)) {
-                                eprintln!(
-                                    "  WARNING: negative cache write failed for {}: {}",
-                                    url, e
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("  WARNING: negative cache init failed: {}", e);
-                        }
-                    }
-                }
-            }
-        }
-
-        result
-    }
-
-    /// Fetch a POM file from the repository.
-    /// Returns `Ok((PomMetadata, was_network_hit))` or `Err((FetchError, was_network_hit))`.
+    /// Fetch and parse the POM of `group_id:artifact_id:version`.
     fn fetch_pom(
         &self,
         group_id: &str,
         artifact_id: &str,
         version: &str,
-        base_delay_ms: &mut u64,
-    ) -> std::result::Result<(PomMetadata, bool), (FetchError, bool)> {
+    ) -> std::result::Result<PomMetadata, FetchError> {
         let pom_url = self.build_pom_url(group_id, artifact_id, version);
-
-        let pom_validator =
-            |body: &[u8]| -> std::result::Result<(), String> { validate_pom_xml(body) };
-
-        // TTL based on version classification
-        let pom_ttl = match classify_version(Some(version)) {
-            VersionClass::ConcreteVersion(_) => None, // indefinite
-            VersionClass::Snapshot(_) => Some(Duration::from_secs(3600)), // 1h
-            _ => Some(Duration::from_secs(24 * 3600)), // 24h default
-        };
-
-        let (bytes, was_hit) = if let Some(ref cache) = self.http_cache {
-            let pom_cache = match cache.sibling("maven-pom") {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!(
-                        "  WARNING: POM cache init failed: {}, proceeding without cache",
-                        e
-                    );
-                    return self.fetch_pom_direct(
-                        group_id,
-                        artifact_id,
-                        version,
-                        &pom_url,
-                        base_delay_ms,
-                    );
-                }
-            };
-            let fetcher = CachedFetcher::new(
-                pom_cache,
-                Duration::from_secs(6 * 3600), // negative_ttl: 6h for 404s
-                self.refresh,
-            );
-            let outcome = fetcher.fetch(&pom_url, pom_ttl, &pom_validator, |req_url, etag| {
-                self.http_get_with_retry(req_url, etag, base_delay_ms, 5)
-            });
-            let hit = outcome.was_network_hit;
-            match outcome.result {
-                Ok(b) => (b, hit),
-                Err(e) => return Err((e, hit)),
-            }
-        } else {
-            self.direct_fetch_with_retry(&pom_url, base_delay_ms, 5)
-                .map_err(|e| (e, true))?
-        };
-
-        // Validate XML structure before parsing (the cached path already
-        // validated via CachedFetcher, but the direct/no-cache path did not).
-        validate_pom_xml(&bytes).map_err(|detail| {
-            (
-                FetchError::InvalidResponse {
-                    url: pom_url.clone(),
-                    detail,
-                },
-                was_hit,
-            )
+        let bytes =
+            self.fetch_bytes(&pom_url, "maven-pom", &|body: &[u8]| validate_pom_xml(body))?;
+        let xml = std::str::from_utf8(&bytes).map_err(|e| FetchError::Parse {
+            url: pom_url.clone(),
+            detail: e.to_string(),
         })?;
-
-        let xml = std::str::from_utf8(&bytes).map_err(|e| {
-            (
-                FetchError::Parse {
-                    url: pom_url.clone(),
-                    detail: e.to_string(),
-                },
-                was_hit,
-            )
-        })?;
-        let pom = self
-            .parse_pom(xml, group_id, artifact_id, version)
-            .map_err(|e| {
-                (
-                    FetchError::Parse {
-                        url: pom_url.clone(),
-                        detail: e,
-                    },
-                    was_hit,
-                )
-            })?;
-        Ok((pom, was_hit))
-    }
-
-    /// Direct POM fetch without cache (shared by no-cache path and cache-init fallback).
-    fn fetch_pom_direct(
-        &self,
-        group_id: &str,
-        artifact_id: &str,
-        version: &str,
-        pom_url: &str,
-        base_delay_ms: &mut u64,
-    ) -> std::result::Result<(PomMetadata, bool), (FetchError, bool)> {
-        let (bytes, was_hit) = self
-            .direct_fetch_with_retry(pom_url, base_delay_ms, 5)
-            .map_err(|e| (e, true))?;
-
-        // Validate XML structure before parsing
-        validate_pom_xml(&bytes).map_err(|detail| {
-            (
-                FetchError::InvalidResponse {
-                    url: pom_url.to_string(),
-                    detail,
-                },
-                was_hit,
-            )
-        })?;
-
-        let xml = std::str::from_utf8(&bytes).map_err(|e| {
-            (
-                FetchError::Parse {
-                    url: pom_url.to_string(),
-                    detail: e.to_string(),
-                },
-                was_hit,
-            )
-        })?;
-        let pom = self
-            .parse_pom(xml, group_id, artifact_id, version)
-            .map_err(|e| {
-                (
-                    FetchError::Parse {
-                        url: pom_url.to_string(),
-                        detail: e,
-                    },
-                    was_hit,
-                )
-            })?;
-        Ok((pom, was_hit))
-    }
-
-    /// HTTP GET with retry logic, returning `HttpResponse` for CachedFetcher.
-    ///
-    /// Retries on 429 (rate limit) and 5xx (server errors), matching
-    /// `FetchError::is_retryable()`. Tracks the last status so the
-    /// fallthrough error carries a real status code, not a fabricated 0.
-    /// Fetch through the shared transport.
-    ///
-    /// Retry, backoff, `Retry-After` and per-host pacing used to be a
-    /// 60-line loop here, duplicated in pypi. `max_attempts` is honoured by
-    /// building a policy for this call; `_base_delay_ms` is vestigial.
-    fn http_get_with_retry(
-        &self,
-        url: &str,
-        etag: Option<&str>,
-        _base_delay_ms: &mut u64,
-        max_attempts: u32,
-    ) -> std::result::Result<HttpResponse, FetchError> {
-        self.transport_for(max_attempts).get(url, etag)
-    }
-
-    /// Direct fetch, bypassing the cache. Returns (bytes, was_network_hit).
-    ///
-    /// Retry and backoff are the transport's; `_base_delay_ms` is vestigial.
-    fn direct_fetch_with_retry(
-        &self,
-        url: &str,
-        _base_delay_ms: &mut u64,
-        max_attempts: u32,
-    ) -> std::result::Result<(Vec<u8>, bool), FetchError> {
-        self.transport_for(max_attempts)
-            .get(url, None)
-            .map(|resp| (resp.bytes, true))
-    }
-
-    /// Pick the transport matching this call's attempt budget. Maven uses
-    /// 3 attempts for the search API and 5 for repository fetches.
-    fn transport_for(&self, max_attempts: u32) -> &HttpTransport {
-        if max_attempts <= 3 {
-            &self.search_transport
-        } else {
-            &self.transport
-        }
+        self.parse_pom(xml, group_id, artifact_id, version)
+            .map_err(|e| FetchError::Parse {
+                url: pom_url,
+                detail: e,
+            })
     }
 
     fn build_pom_url(&self, group_id: &str, artifact_id: &str, version: &str) -> String {
@@ -1106,8 +677,6 @@ impl MavenCollector {
             state.roots_provided, state.roots_unique
         );
 
-        let mut base_delay_ms = self.delay_ms;
-
         // Root resolution phase
         for (idx, seed) in unique_seeds.iter().enumerate() {
             let (group, artifact) = (&seed.group_id, &seed.artifact_id);
@@ -1138,8 +707,8 @@ impl MavenCollector {
                 continue;
             }
 
-            match self.get_latest_version(group, artifact, &mut base_delay_ms) {
-                Ok((version, was_hit)) => {
+            match self.get_latest_version(group, artifact) {
+                Ok(version) => {
                     state.roots_resolved += 1;
                     try_enqueue(
                         &mut state,
@@ -1150,20 +719,14 @@ impl MavenCollector {
                         self.max_depth,
                         self.max_packages,
                     );
-                    if was_hit && self.delay_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(self.delay_ms));
-                    }
                 }
-                Err((_e, was_hit)) => {
+                Err(_e) => {
                     state.root_resolution_failures += 1;
                     state.roots_resolved += 1;
                     eprintln!(
                         "  Root resolution failed for {}:{}: {}",
                         group, artifact, _e
                     );
-                    if was_hit && self.delay_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(self.delay_ms));
-                    }
                 }
             }
         }
@@ -1182,8 +745,8 @@ impl MavenCollector {
                 );
             }
 
-            match self.fetch_pom(&g, &a, &v, &mut base_delay_ms) {
-                Ok((pom, was_hit)) => {
+            match self.fetch_pom(&g, &a, &v) {
+                Ok(pom) => {
                     state.fetched_ok += 1;
 
                     // Emit package metadata (without deps)
@@ -1238,20 +801,13 @@ impl MavenCollector {
                             }
                         }
                     }
-
-                    if was_hit && self.delay_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(self.delay_ms));
-                    }
                 }
-                Err((e, was_hit)) => {
+                Err(e) => {
                     *state
                         .fetch_errors
                         .entry(e.classification().to_string())
                         .or_insert(0) += 1;
                     eprintln!("  Error fetching {}:{}:{}: {}", g, a, v, e);
-                    if was_hit && self.delay_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(self.delay_ms));
-                    }
                 }
             }
         }
@@ -1473,6 +1029,12 @@ fn dep_identity(pkg_uri: &str, ordinal: usize, dep: &PomDependency) -> String {
 /// Prefers `<release>` (excludes snapshots/pre-releases per Maven's own
 /// convention) and falls back to `<latest>` if `<release>` is absent or
 /// empty.
+///
+/// Metadata written by old deployers often has neither -- `ant:ant-launcher`
+/// lists only `<versions>` -- so after those come the last non-SNAPSHOT entry
+/// of `<versions>` (deployers append, so the list runs oldest to newest) and
+/// finally the top-level `<version>`. Without these, 3 of 60 sampled roots
+/// failed to resolve.
 fn parse_metadata_version(xml: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -1482,6 +1044,8 @@ fn parse_metadata_version(xml: &str) -> Option<String> {
     let mut current_text = String::new();
     let mut release: Option<String> = None;
     let mut latest: Option<String> = None;
+    let mut last_listed: Option<String> = None;
+    let mut top_level: Option<String> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1498,6 +1062,13 @@ fn parse_metadata_version(xml: &str) -> Option<String> {
                     release = Some(current_text.trim().to_string());
                 } else if path == "metadata/versioning/latest" {
                     latest = Some(current_text.trim().to_string());
+                } else if path == "metadata/versioning/versions/version" {
+                    let v = current_text.trim();
+                    if !v.is_empty() && !v.ends_with("-SNAPSHOT") {
+                        last_listed = Some(v.to_string());
+                    }
+                } else if path == "metadata/version" {
+                    top_level = Some(current_text.trim().to_string());
                 }
                 path_stack.pop();
                 current_text.clear();
@@ -1512,6 +1083,8 @@ fn parse_metadata_version(xml: &str) -> Option<String> {
     release
         .filter(|s| !s.is_empty())
         .or_else(|| latest.filter(|s| !s.is_empty()))
+        .or(last_listed)
+        .or_else(|| top_level.filter(|s| !s.is_empty()))
 }
 
 fn parse_pom(
@@ -2110,27 +1683,6 @@ fn validate_pom_trailing(reader: &mut quick_xml::Reader<&[u8]>) -> std::result::
     }
 }
 
-/// Validate search JSON: parseable, with valid `latestVersion` when docs exist.
-///
-/// - Empty `docs` array is accepted (legitimate "not found"). The caller
-///   handles negative caching via `parse_search_version_with_cache()`.
-/// - Non-empty docs with empty or missing `latestVersion` are REJECTED so
-///   CachedFetcher does not cache malformed responses for 24h.
-/// - Unparseable JSON / non-JSON (proxy errors, Cloudflare) is rejected.
-fn validate_search_json(body: &[u8]) -> std::result::Result<(), String> {
-    let text = std::str::from_utf8(body).map_err(|e| format!("non-UTF8: {}", e))?;
-    let resp: SearchResponse =
-        serde_json::from_str(text).map_err(|e| format!("JSON parse: {}", e))?;
-    // Empty docs is valid (not-found) — accepted for caching
-    // But if docs exist, every doc must have a nonempty latestVersion
-    for doc in &resp.response.docs {
-        if doc.latest_version.is_empty() {
-            return Err("search result doc has empty latestVersion".into());
-        }
-    }
-    Ok(())
-}
-
 /// Read Maven coordinates from a seed file, one per line.
 ///
 /// Accepts both `groupId:artifactId` (version resolved at collection time)
@@ -2168,6 +1720,7 @@ pub fn read_maven_seed_file(path: &str) -> Result<Vec<MavenSeed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cached_fetch::HttpResponse;
     use std::io::{Read, Write};
     use tempfile::NamedTempFile;
 
@@ -2220,10 +1773,7 @@ mod tests {
   </dependencies>
 </project>"#;
 
-        let collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        );
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".into());
         let pom = collector
             .parse_pom(pom_xml, "org.example", "my-lib", "1.0.0")
             .unwrap();
@@ -2247,10 +1797,7 @@ mod tests {
         use std::collections::{BTreeMap, BTreeSet};
         use std::str::FromStr;
 
-        let collector = MavenCollector::new(
-            "https://example.org/search".into(),
-            "https://example.org/repo".into(),
-        );
+        let collector = MavenCollector::new("https://example.org/repo".into());
         let temp = NamedTempFile::new().unwrap();
         let mut writer = NTriplesWriter::new(temp.reopen().unwrap());
         let mut triples = 0;
@@ -2297,10 +1844,7 @@ mod tests {
 
     #[test]
     fn test_emit_maven_artifact_with_coordinates() {
-        let collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        );
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".into());
         let temp_file = NamedTempFile::new().unwrap();
         let mut writer = NTriplesWriter::new(temp_file.reopen().unwrap());
 
@@ -2349,10 +1893,7 @@ mod tests {
 
     #[test]
     fn test_parse_pom_with_scm() {
-        let collector = MavenCollector::new(
-            "https://search.maven.org".to_string(),
-            "https://repo1.maven.org/maven2".to_string(),
-        );
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".to_string());
         let pom_xml = r#"<?xml version="1.0"?>
 <project>
   <groupId>org.springframework</groupId>
@@ -2424,220 +1965,16 @@ mod tests {
     #[test]
     fn test_with_cache_creates_cache() {
         let tmp = tempfile::tempdir().unwrap();
-        let collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        )
-        .with_cache(tmp.path().to_str().unwrap())
-        .unwrap();
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".into())
+            .with_cache(tmp.path().to_str().unwrap())
+            .unwrap();
 
         assert!(collector.http_cache.is_some());
     }
 
-    #[test]
-    fn test_with_refresh() {
-        let collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        )
-        .with_refresh(true);
-
-        assert!(collector.refresh);
-    }
-
     // ── Cache TTL tests via collector methods against mock servers ──────
 
-    #[test]
-    fn test_concrete_pom_cached_indefinitely_via_collector() {
-        use crate::http_cache::{HttpCache, MockClock};
-        use std::sync::Arc;
-
-        let mut server = mockito::Server::new();
-        let tmp = tempfile::tempdir().unwrap();
-        let cache_dir = tmp.path().to_str().unwrap();
-        let clock = Arc::new(MockClock::new(1_000_000));
-
-        // Mock POM — should only be hit once
-        let pom_mock = server
-            .mock("GET", "/maven2/org/ex/lib/1.0/lib-1.0.pom")
-            .with_status(200)
-            .with_body(r#"<?xml version="1.0"?><project><groupId>org.ex</groupId><artifactId>lib</artifactId><version>1.0</version></project>"#)
-            .expect(1)
-            .create();
-
-        let collector = MavenCollector {
-            transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            search_base: server.url(),
-            repo_base: format!("{}/maven2", server.url()),
-            http_cache: Some(HttpCache::with_clock(cache_dir, "maven", clock.clone()).unwrap()),
-            refresh: false,
-            max_depth: 3,
-            max_roots: 10_000,
-            max_packages: 5_000,
-            delay_ms: 0,
-            graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
-        };
-
-        let mut delay = 1u64;
-        let r1 = collector.fetch_pom("org.ex", "lib", "1.0", &mut delay);
-        assert!(r1.is_ok());
-
-        // Advance 30 days — concrete version should still be cached
-        clock.advance(30 * 24 * 3600);
-
-        let r2 = collector.fetch_pom("org.ex", "lib", "1.0", &mut delay);
-        assert!(r2.is_ok());
-        assert!(!r2.unwrap().1, "second call should use cache");
-
-        pom_mock.assert(); // only 1 network hit
-    }
-
-    #[test]
-    fn test_snapshot_pom_expires_after_1h_via_collector() {
-        use crate::http_cache::{HttpCache, MockClock};
-        use std::sync::Arc;
-
-        let mut server = mockito::Server::new();
-        let tmp = tempfile::tempdir().unwrap();
-        let cache_dir = tmp.path().to_str().unwrap();
-        let clock = Arc::new(MockClock::new(1_000_000));
-
-        // Mock returns POM — should be hit twice (once fresh, once after expiry)
-        let _pom = server
-            .mock("GET", mockito::Matcher::Regex(r".*1\.0-SNAPSHOT.*".into()))
-            .with_status(200)
-            .with_body(r#"<?xml version="1.0"?><project><groupId>org.ex</groupId><artifactId>lib</artifactId><version>1.0-SNAPSHOT</version></project>"#)
-            .expect(2)
-            .create();
-
-        let collector = MavenCollector {
-            transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            search_base: server.url(),
-            repo_base: format!("{}/maven2", server.url()),
-            http_cache: Some(HttpCache::with_clock(cache_dir, "maven", clock.clone()).unwrap()),
-            refresh: false,
-            max_depth: 3,
-            max_roots: 10_000,
-            max_packages: 5_000,
-            delay_ms: 0,
-            graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
-        };
-
-        let mut delay = 1u64;
-        let r1 = collector.fetch_pom("org.ex", "lib", "1.0-SNAPSHOT", &mut delay);
-        assert!(r1.is_ok());
-
-        // Advance past 1h TTL
-        clock.advance(2 * 3600);
-
-        let r2 = collector.fetch_pom("org.ex", "lib", "1.0-SNAPSHOT", &mut delay);
-        assert!(r2.is_ok());
-        assert!(
-            r2.unwrap().1,
-            "second call should hit network after TTL expiry"
-        );
-    }
-
-    #[test]
-    fn test_search_cache_24h_ttl_via_collector() {
-        use crate::http_cache::{HttpCache, MockClock};
-        use std::sync::Arc;
-
-        let mut server = mockito::Server::new();
-        let tmp = tempfile::tempdir().unwrap();
-        let cache_dir = tmp.path().to_str().unwrap();
-        let clock = Arc::new(MockClock::new(1_000_000));
-
-        // Search should be hit twice (once fresh, once after 24h expiry)
-        let _search = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"solrsearch/select.*".into()),
-            )
-            .with_status(200)
-            .with_body(r#"{"response":{"docs":[{"latestVersion":"1.0"}]}}"#)
-            .expect(2)
-            .create();
-
-        let collector = MavenCollector {
-            transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            search_base: server.url(),
-            repo_base: format!("{}/maven2", server.url()),
-            http_cache: Some(HttpCache::with_clock(cache_dir, "maven", clock.clone()).unwrap()),
-            refresh: false,
-            max_depth: 3,
-            max_roots: 10_000,
-            max_packages: 5_000,
-            delay_ms: 0,
-            graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
-        };
-
-        let mut delay = 1u64;
-        let r1 = collector.get_latest_version("org.ex", "lib", &mut delay);
-        assert!(r1.is_ok());
-        assert!(r1.unwrap().1, "first call hits network");
-
-        // Still cached at 23h
-        clock.advance(23 * 3600);
-        let r2 = collector.get_latest_version("org.ex", "lib", &mut delay);
-        assert!(r2.is_ok());
-        assert!(!r2.unwrap().1, "within 24h, should use cache");
-
-        // Expired past 24h
-        clock.advance(2 * 3600);
-        let r3 = collector.get_latest_version("org.ex", "lib", &mut delay);
-        assert!(r3.is_ok());
-        assert!(r3.unwrap().1, "after 25h, should hit network again");
-    }
-
     // ── Cache integration tests ─────────────────────────────────────────
-
-    #[test]
-    fn test_search_and_pom_use_separate_cache_namespaces() {
-        let mut server = mockito::Server::new();
-        let tmp = tempfile::tempdir().unwrap();
-
-        // Set up search and POM mocks (each hit exactly once)
-        let search = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"solrsearch/select.*".into()),
-            )
-            .with_status(200)
-            .with_body(r#"{"response":{"docs":[{"latestVersion":"1.0"}]}}"#)
-            .expect(1)
-            .create();
-        let pom = server
-            .mock("GET", "/maven2/org/ns/lib/1.0/lib-1.0.pom")
-            .with_status(200)
-            .with_body(r#"<?xml version="1.0"?><project><groupId>org.ns</groupId><artifactId>lib</artifactId><version>1.0</version></project>"#)
-            .expect(1)
-            .create();
-
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()))
-            .with_cache(tmp.path().to_str().unwrap())
-            .unwrap();
-
-        let mut delay = 1u64;
-
-        // First call populates both caches
-        let r = collector.fetch_artifact_with_retry("org.ns", "lib", &mut delay);
-        assert!(r.is_ok());
-
-        // Second call should be fully cached (neither endpoint hit)
-        let r2 = collector.fetch_artifact_with_retry("org.ns", "lib", &mut delay);
-        assert!(r2.is_ok());
-        assert!(!r2.unwrap().1);
-
-        search.assert();
-        pom.assert();
-    }
 
     #[test]
     fn test_cache_refresh_bypasses_fresh_entry() {
@@ -2901,38 +2238,6 @@ mod tests {
         assert!(validate_pom_xml(xml).is_ok());
     }
 
-    // ── Search validator tests ──────────────────────────────────────────
-
-    #[test]
-    fn test_validate_search_json_valid() {
-        let json = br#"{"response":{"docs":[{"latestVersion":"1.0"}]}}"#;
-        assert!(validate_search_json(json).is_ok());
-    }
-
-    #[test]
-    fn test_validate_search_json_accepts_empty_docs() {
-        // Validator accepts all valid JSON structure. Empty docs is
-        // handled semantically in parse_search_version(), not here.
-        let json = br#"{"response":{"docs":[]}}"#;
-        assert!(validate_search_json(json).is_ok());
-    }
-
-    #[test]
-    fn test_validate_search_json_rejects_empty_latest_version() {
-        // Empty latestVersion is malformed — validator rejects so
-        // CachedFetcher does NOT cache this 200 body.
-        let json = br#"{"response":{"docs":[{"latestVersion":""}]}}"#;
-        let result = validate_search_json(json);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("empty latestVersion"));
-    }
-
-    #[test]
-    fn test_validate_search_json_rejects_html() {
-        let html = b"<html>Cloudflare challenge</html>";
-        assert!(validate_search_json(html).is_err());
-    }
-
     // ── Uncached path validation tests ──────────────────────────────────
 
     #[test]
@@ -2947,12 +2252,10 @@ mod tests {
             .create();
 
         // No cache — exercises the direct path
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
-
-        let mut delay = 1u64;
-        let result = collector.fetch_pom("org.proxy", "lib", "1.0", &mut delay);
+        let collector = MavenCollector::new(format!("{}/maven2", server.url()));
+        let result = collector.fetch_pom("org.proxy", "lib", "1.0");
         assert!(result.is_err(), "uncached HTML response should be rejected");
-        let (err, _) = result.unwrap_err();
+        let err = result.unwrap_err();
         assert!(
             matches!(err, FetchError::InvalidResponse { .. }),
             "expected InvalidResponse, got: {}",
@@ -2970,12 +2273,10 @@ mod tests {
             .with_body("<project><groupId>org.trunc2</groupId>")
             .create();
 
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
-
-        let mut delay = 1u64;
-        let result = collector.fetch_pom("org.trunc2", "lib", "1.0", &mut delay);
+        let collector = MavenCollector::new(format!("{}/maven2", server.url()));
+        let result = collector.fetch_pom("org.trunc2", "lib", "1.0");
         assert!(result.is_err());
-        let (err, _) = result.unwrap_err();
+        let err = result.unwrap_err();
         assert!(
             matches!(err, FetchError::InvalidResponse { .. }),
             "expected InvalidResponse for truncated POM, got: {}",
@@ -2983,95 +2284,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_empty_latest_version_not_negative_cached() {
-        let mut server = mockito::Server::new();
-        let tmp = tempfile::tempdir().unwrap();
-
-        // Returns a doc with empty latestVersion — should NOT be negative-cached.
-        // Validator rejects → CachedFetcher does NOT cache the 200 body.
-        let mock = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"solrsearch/select.*".into()),
-            )
-            .with_status(200)
-            .with_body(r#"{"response":{"docs":[{"latestVersion":""}]}}"#)
-            .expect(2) // both calls hit network (not cached)
-            .create();
-
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()))
-            .with_cache(tmp.path().to_str().unwrap())
-            .unwrap();
-
-        let mut delay = 1u64;
-
-        let r1 = collector.get_latest_version("com.malformed", "lib", &mut delay);
-        assert!(r1.is_err());
-        let (err1, _) = r1.unwrap_err();
-        assert!(
-            matches!(err1, FetchError::InvalidResponse { .. }),
-            "expected InvalidResponse for empty latestVersion, got: {}",
-            err1
-        );
-
-        // Second call should also hit network (NOT negative-cached)
-        let r2 = collector.get_latest_version("com.malformed", "lib", &mut delay);
-        assert!(r2.is_err());
-
-        mock.assert(); // verify both calls actually hit network
-    }
-
     // ── Mockito-based collector acceptance tests ────────────────────────
-
-    #[test]
-    fn test_search_and_pom_cached_with_different_ttls() {
-        let mut server = mockito::Server::new();
-        let tmp = tempfile::tempdir().unwrap();
-
-        let search_mock = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"solrsearch/select.*".into()),
-            )
-            .with_status(200)
-            .with_body(r#"{"response":{"docs":[{"latestVersion":"1.0.0"}]}}"#)
-            .expect(1)
-            .create();
-
-        let pom_mock = server
-            .mock("GET", "/maven2/org/example/lib/1.0.0/lib-1.0.0.pom")
-            .with_status(200)
-            .with_body(
-                r#"<?xml version="1.0"?>
-<project>
-  <groupId>org.example</groupId>
-  <artifactId>lib</artifactId>
-  <version>1.0.0</version>
-</project>"#,
-            )
-            .expect(1)
-            .create();
-
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()))
-            .with_cache(tmp.path().to_str().unwrap())
-            .unwrap();
-
-        let mut delay = 1u64;
-
-        let result = collector.fetch_artifact_with_retry("org.example", "lib", &mut delay);
-        assert!(result.is_ok());
-        let (pom, was_hit) = result.unwrap();
-        assert!(was_hit);
-        assert_eq!(pom.version, "1.0.0");
-
-        let result2 = collector.fetch_artifact_with_retry("org.example", "lib", &mut delay);
-        assert!(result2.is_ok());
-        assert!(!result2.unwrap().1);
-
-        search_mock.assert();
-        pom_mock.assert();
-    }
 
     #[test]
     fn test_conditional_304_on_expired_pom_with_etag() {
@@ -3099,13 +2312,13 @@ mod tests {
             .unwrap();
         clock.advance(60);
 
-        let _search = server
+        let _metadata = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch/select.*".into()),
+                mockito::Matcher::Regex(r"maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(r#"{"response":{"docs":[{"latestVersion":"2.0.0"}]}}"#)
+            .with_body(make_metadata_xml("2.0.0"))
             .create();
 
         let pom_304 = server
@@ -3117,23 +2330,16 @@ mod tests {
 
         let collector = MavenCollector {
             transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            search_base: server.url(),
             repo_base: format!("{}/maven2", server.url()),
             http_cache: Some(HttpCache::with_clock(cache_dir, "maven", clock.clone()).unwrap()),
-            refresh: false,
             max_depth: 3,
             max_roots: 10_000,
             max_packages: 5_000,
-            delay_ms: 0,
             graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
         };
-
-        let mut delay = 1u64;
-        let result = collector.fetch_pom("org.test", "lib", "2.0.0", &mut delay);
+        let result = collector.fetch_pom("org.test", "lib", "2.0.0");
         assert!(result.is_ok());
-        assert_eq!(result.unwrap().0.version, "2.0.0");
+        assert_eq!(result.unwrap().version, "2.0.0");
         pom_304.assert();
     }
 
@@ -3205,107 +2411,6 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_search_docs_cached_as_negative() {
-        let mut server = mockito::Server::new();
-        let tmp = tempfile::tempdir().unwrap();
-
-        // Mock returns empty docs (artifact not found).
-        // Validator rejects → CachedFetcher doesn't cache as 200.
-        // Collector manually caches 404 with 6h negative TTL.
-        let empty_mock = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"solrsearch/select.*".into()),
-            )
-            .with_status(200)
-            .with_body(r#"{"response":{"docs":[]}}"#)
-            .expect(1) // only one network call
-            .create();
-
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()))
-            .with_cache(tmp.path().to_str().unwrap())
-            .unwrap();
-
-        let mut delay = 1u64;
-
-        // First call: hits network, returns NotFound
-        let result = collector.get_latest_version("com.missing", "artifact", &mut delay);
-        assert!(result.is_err());
-        let (err, was_hit) = result.unwrap_err();
-        assert!(was_hit, "first call should hit network");
-        assert!(
-            matches!(err, FetchError::NotFound { .. }),
-            "expected NotFound, got: {}",
-            err
-        );
-
-        // Second call: should NOT hit network (cached 404)
-        let result2 = collector.get_latest_version("com.missing", "artifact", &mut delay);
-        assert!(result2.is_err());
-        let (err2, was_hit2) = result2.unwrap_err();
-        assert!(!was_hit2, "second call should use cached 404");
-        assert!(matches!(err2, FetchError::NotFound { .. }));
-
-        empty_mock.assert();
-    }
-
-    #[test]
-    fn test_empty_search_docs_negative_cache_expires_at_6h() {
-        use crate::http_cache::{HttpCache, MockClock};
-        use std::sync::Arc;
-
-        let mut server = mockito::Server::new();
-        let tmp = tempfile::tempdir().unwrap();
-        let cache_dir = tmp.path().to_str().unwrap();
-        let clock = Arc::new(MockClock::new(1_000_000));
-
-        // First call returns empty docs, second (after 6h+) also returns empty docs
-        let _empty = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"solrsearch/select.*".into()),
-            )
-            .with_status(200)
-            .with_body(r#"{"response":{"docs":[]}}"#)
-            .expect(2) // hit twice: initial + after negative TTL expires
-            .create();
-
-        let collector = MavenCollector {
-            transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            search_base: server.url(),
-            repo_base: format!("{}/maven2", server.url()),
-            http_cache: Some(HttpCache::with_clock(cache_dir, "maven", clock.clone()).unwrap()),
-            refresh: false,
-            max_depth: 3,
-            max_roots: 10_000,
-            max_packages: 5_000,
-            delay_ms: 0,
-            graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
-        };
-
-        let mut delay = 1u64;
-
-        // First call: network hit, cached as 404 with 6h TTL
-        let r1 = collector.get_latest_version("com.missing", "lib", &mut delay);
-        assert!(r1.is_err());
-        assert!(r1.unwrap_err().1, "first call should hit network");
-
-        // At 5h: still cached
-        clock.advance(5 * 3600);
-        let r2 = collector.get_latest_version("com.missing", "lib", &mut delay);
-        assert!(r2.is_err());
-        assert!(!r2.unwrap_err().1, "at 5h, should use cached 404");
-
-        // At 7h: negative cache expired, hits network again
-        clock.advance(2 * 3600);
-        let r3 = collector.get_latest_version("com.missing", "lib", &mut delay);
-        assert!(r3.is_err());
-        assert!(r3.unwrap_err().1, "at 7h, negative cache should be expired");
-    }
-
-    #[test]
     fn test_invalid_pom_not_cached() {
         let mut server = mockito::Server::new();
         let tmp = tempfile::tempdir().unwrap();
@@ -3317,14 +2422,12 @@ mod tests {
             .expect(2)
             .create();
 
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()))
+        let collector = MavenCollector::new(format!("{}/maven2", server.url()))
             .with_cache(tmp.path().to_str().unwrap())
             .unwrap();
-
-        let mut delay = 1u64;
-        let r1 = collector.fetch_pom("org.bad", "lib", "1.0", &mut delay);
+        let r1 = collector.fetch_pom("org.bad", "lib", "1.0");
         assert!(r1.is_err());
-        let r2 = collector.fetch_pom("org.bad", "lib", "1.0", &mut delay);
+        let r2 = collector.fetch_pom("org.bad", "lib", "1.0");
         assert!(r2.is_err());
         invalid_mock.assert();
     }
@@ -3342,14 +2445,12 @@ mod tests {
             .expect(2) // not cached, so hit twice
             .create();
 
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()))
+        let collector = MavenCollector::new(format!("{}/maven2", server.url()))
             .with_cache(tmp.path().to_str().unwrap())
             .unwrap();
-
-        let mut delay = 1u64;
-        let r1 = collector.fetch_pom("org.trunc", "lib", "1.0", &mut delay);
+        let r1 = collector.fetch_pom("org.trunc", "lib", "1.0");
         assert!(r1.is_err());
-        let r2 = collector.fetch_pom("org.trunc", "lib", "1.0", &mut delay);
+        let r2 = collector.fetch_pom("org.trunc", "lib", "1.0");
         assert!(r2.is_err());
         truncated_mock.assert();
     }
@@ -3373,36 +2474,33 @@ mod tests {
             .expect(1)
             .create();
 
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()))
+        let collector = MavenCollector::new(format!("{}/maven2", server.url()))
             .with_cache(tmp.path().to_str().unwrap())
             .unwrap();
-
-        let mut delay = 1u64;
-        let result = collector.fetch_pom("org.retry", "lib", "1.0", &mut delay);
+        let result = collector.fetch_pom("org.retry", "lib", "1.0");
         assert!(
             result.is_ok(),
             "Expected retry to succeed, got: {:?}",
             result.err()
         );
-        let (pom, was_hit) = result.unwrap();
+        let pom = result.unwrap();
         assert_eq!(pom.group_id, "org.retry");
-        assert!(was_hit);
         pom_mock.assert();
         pom_ok.assert();
     }
 
     #[test]
-    fn test_failed_network_reports_was_network_hit() {
+    fn test_pom_http_error_propagates() {
         let mut server = mockito::Server::new();
         let tmp = tempfile::tempdir().unwrap();
 
-        let _search = server
+        let _metadata = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch/select.*".into()),
+                mockito::Matcher::Regex(r"maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(r#"{"response":{"docs":[{"latestVersion":"1.0"}]}}"#)
+            .with_body(make_metadata_xml("1.0"))
             .create();
 
         // Use 403 (non-retryable) instead of 500 to avoid exponential
@@ -3413,15 +2511,12 @@ mod tests {
             .expect(1)
             .create();
 
-        let collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()))
+        let collector = MavenCollector::new(format!("{}/maven2", server.url()))
             .with_cache(tmp.path().to_str().unwrap())
             .unwrap();
-
-        let mut delay = 1u64;
-        let result = collector.fetch_artifact_with_retry("org.fail", "lib", &mut delay);
+        let result = collector.fetch_artifact("org.fail", "lib");
         assert!(result.is_err());
-        let (err, was_hit) = result.unwrap_err();
-        assert!(was_hit, "failed network should report was_network_hit=true");
+        let err = result.unwrap_err();
         assert!(
             matches!(err, FetchError::HttpStatus { status: 403, .. }),
             "expected HttpStatus 403, got: {}",
@@ -4437,10 +3532,7 @@ mod tests {
 
     #[test]
     fn test_emit_exclusion_triples() {
-        let collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        );
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".into());
         let temp_file = NamedTempFile::new().unwrap();
         let mut writer = NTriplesWriter::new(temp_file.reopen().unwrap());
 
@@ -4521,10 +3613,7 @@ mod tests {
 
     #[test]
     fn test_emit_type_and_classifier_triples() {
-        let collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        );
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".into());
         let temp_file = NamedTempFile::new().unwrap();
         let mut writer = NTriplesWriter::new(temp_file.reopen().unwrap());
 
@@ -4591,10 +3680,7 @@ mod tests {
 
     #[test]
     fn test_same_ga_different_types_produce_distinct_dep_nodes() {
-        let collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        );
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".into());
         let temp_file = NamedTempFile::new().unwrap();
         let mut writer = NTriplesWriter::new(temp_file.reopen().unwrap());
 
@@ -4705,10 +3791,7 @@ mod tests {
 
     #[test]
     fn test_two_identical_exclusions_produce_distinct_nodes() {
-        let collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        );
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".into());
         let temp_file = NamedTempFile::new().unwrap();
         let mut writer = NTriplesWriter::new(temp_file.reopen().unwrap());
 
@@ -5201,10 +4284,11 @@ mod tests {
         )
     }
 
-    fn make_search_json(version: &str) -> String {
+    fn make_metadata_xml(version: &str) -> String {
         format!(
-            r#"{{"response":{{"docs":[{{"latestVersion":"{}"}}]}}}}"#,
-            version
+            "<metadata><versioning><latest>{v}</latest><release>{v}</release>\
+             <versions><version>{v}</version></versions></versioning></metadata>",
+            v = version
         )
     }
 
@@ -5215,10 +4299,10 @@ mod tests {
         let _sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let _pa = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5247,9 +4331,8 @@ mod tests {
             .expect(0)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 1;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5270,10 +4353,10 @@ mod tests {
         let _sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let pa = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5298,9 +4381,8 @@ mod tests {
             .expect(1)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 5;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5318,10 +4400,10 @@ mod tests {
         let _sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let _pa = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5347,9 +4429,8 @@ mod tests {
             .expect(0)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 3;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5368,10 +4449,10 @@ mod tests {
         let _sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let _pa = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5388,9 +4469,8 @@ mod tests {
             .expect(0)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 3;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5409,10 +4489,10 @@ mod tests {
         let _sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let _pa = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5425,9 +4505,8 @@ mod tests {
             ))
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 3;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5447,10 +4526,10 @@ mod tests {
         let sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .expect(1)
             .create();
         let _pa = server
@@ -5460,9 +4539,8 @@ mod tests {
             .expect(1)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 0;
-        collector.delay_ms = 0;
 
         let seeds = vec![
             MavenSeed::unpinned("org.a", "art-a"),
@@ -5481,14 +4559,16 @@ mod tests {
     fn test_recursive_all_roots_fail_error() {
         let mut server = mockito::Server::new();
         let _sa = server
-            .mock("GET", mockito::Matcher::Regex(r"solrsearch".into()))
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"maven-metadata\.xml".into()),
+            )
             .with_status(200)
             .with_body(r#"{"response":{"docs":[]}}"#)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 1;
-        collector.delay_ms = 0;
 
         let seeds = vec![
             MavenSeed::unpinned("org.missing", "lib1"),
@@ -5505,72 +4585,8 @@ mod tests {
     }
 
     #[test]
-    fn search_403_trips_the_breaker_and_falls_back_to_metadata() {
-        // search.maven.org answers throttling of the legacy solrsearch
-        // endpoint with 403, not 429. Because 403 is not retryable the
-        // breaker never tripped, so all 2148 roots in one production run kept
-        // querying an endpoint that had already cut us off: 1794 HTTP 403s,
-        // an 83% root failure rate, and the whole run discarded -- while
-        // repo1's maven-metadata.xml was answering 200 the entire time.
-        let mut server = mockito::Server::new();
-        let search = server
-            .mock("GET", mockito::Matcher::Regex(r"solrsearch".into()))
-            .with_status(403)
-            .expect(1) // tripped after the first refusal, not re-queried per root
-            .create();
-        let meta = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"maven-metadata\.xml".into()),
-            )
-            .with_status(200)
-            .expect(2) // one per root, via the fallback
-            .with_body(
-                r#"<metadata><groupId>org.a</groupId><artifactId>lib</artifactId>
-                   <versioning><latest>2.0</latest><release>2.0</release>
-                   <versions><version>1.0</version><version>2.0</version></versions>
-                   </versioning></metadata>"#,
-            )
-            .create();
-        for art in ["lib1", "lib2"] {
-            server
-                .mock(
-                    "GET",
-                    format!("/maven2/org/a/{}/2.0/{}-2.0.pom", art, art).as_str(),
-                )
-                .with_status(200)
-                .with_body(make_pom_xml("org.a", art, "2.0", &[]))
-                .create();
-        }
-
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
-        collector.max_depth = 0;
-        collector.delay_ms = 0;
-
-        let seeds = vec![
-            MavenSeed::unpinned("org.a", "lib1"),
-            MavenSeed::unpinned("org.a", "lib2"),
-        ];
-        let out = NamedTempFile::new().unwrap();
-        let result = collector.collect_recursive(seeds, out.path().to_str().unwrap());
-
-        assert!(
-            result.is_ok(),
-            "a throttled search API must not fail the run when metadata.xml works: {:?}",
-            result.err()
-        );
-        assert_eq!(result.unwrap().0, 2, "both roots resolve via the fallback");
-        search.assert();
-        meta.assert();
-    }
-
-    #[test]
     fn test_recursive_empty_seed_empty_output() {
-        let mut collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        );
-        collector.delay_ms = 0;
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".into());
 
         let out = NamedTempFile::new().unwrap();
         let result = collector.collect_recursive(vec![], out.path().to_str().unwrap());
@@ -5593,9 +4609,12 @@ mod tests {
     fn test_recursive_max_roots_boundary() {
         let mut server = mockito::Server::new();
         let _s = server
-            .mock("GET", mockito::Matcher::Regex(r"solrsearch".into()))
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"maven-metadata\.xml".into()),
+            )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .expect(2)
             .create();
         let _p1 = server
@@ -5613,10 +4632,9 @@ mod tests {
             .expect(0)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 0;
         collector.max_roots = 2;
-        collector.delay_ms = 0;
 
         let seeds = vec![
             MavenSeed::unpinned("org.a", "a1"),
@@ -5636,9 +4654,12 @@ mod tests {
         // Finding 5: 10 roots, max_packages=2 → skipped count should be 8
         let mut server = mockito::Server::new();
         let _s = server
-            .mock("GET", mockito::Matcher::Regex(r"solrsearch".into()))
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"maven-metadata\.xml".into()),
+            )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         for i in 0..2 {
             let art = format!("a{}", i);
@@ -5652,10 +4673,9 @@ mod tests {
                 .create();
         }
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 0;
         collector.max_packages = 2;
-        collector.delay_ms = 0;
 
         let seeds: Vec<_> = (0..10)
             .map(|i| MavenSeed::unpinned("org.a", format!("a{}", i)))
@@ -5685,10 +4705,10 @@ mod tests {
         let _sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let _pa = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5696,9 +4716,8 @@ mod tests {
             .with_body(pom_with_unresolved)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 3;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5732,10 +4751,10 @@ mod tests {
         let _sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let _pa = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5749,9 +4768,8 @@ mod tests {
             .expect(1)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 3;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5783,10 +4801,10 @@ mod tests {
         let _sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let _pa = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5794,9 +4812,8 @@ mod tests {
             .with_body(pom_xml)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 0;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5829,10 +4846,10 @@ mod tests {
         let _sa = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"solrsearch.*g:org\.a".into()),
+                mockito::Matcher::Regex(r"/maven2/org/a/[^/]+/maven-metadata\.xml".into()),
             )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let _pa = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5840,9 +4857,8 @@ mod tests {
             .with_body(pom_xml)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 0;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5866,9 +4882,12 @@ mod tests {
         // Same as flat collect: seeds processed, no traversal
         let mut server = mockito::Server::new();
         let _s = server
-            .mock("GET", mockito::Matcher::Regex(r"solrsearch".into()))
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"maven-metadata\.xml".into()),
+            )
             .with_status(200)
-            .with_body(make_search_json("1.0"))
+            .with_body(make_metadata_xml("1.0"))
             .create();
         let _p = server
             .mock("GET", "/maven2/org/a/art-a/1.0/art-a-1.0.pom")
@@ -5885,9 +4904,8 @@ mod tests {
             .expect(0) // depth=0 means no traversal
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 0;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::unpinned("org.a", "art-a")];
         let out = NamedTempFile::new().unwrap();
@@ -5900,26 +4918,20 @@ mod tests {
 
     #[test]
     fn test_traversal_fields_wired_to_collector() {
-        let mut collector = MavenCollector::new(
-            "https://search.maven.org".into(),
-            "https://repo1.maven.org/maven2".into(),
-        );
+        let mut collector = MavenCollector::new("https://repo1.maven.org/maven2".into());
         assert_eq!(collector.max_depth, 3);
         assert_eq!(collector.max_roots, 10_000);
         assert_eq!(collector.max_packages, 5_000);
-        assert_eq!(collector.delay_ms, 500);
 
         collector.max_depth = 0;
         collector.max_roots = 50;
         collector.max_packages = 100;
-        collector.delay_ms = 10;
         assert_eq!(collector.max_depth, 0);
         assert_eq!(collector.max_roots, 50);
         assert_eq!(collector.max_packages, 100);
-        assert_eq!(collector.delay_ms, 10);
     }
 
-    // ── maven-metadata.xml fallback (search API outage) ──────────────
+    // ── maven-metadata.xml version parsing ────────────────────────────
 
     #[test]
     fn test_parse_metadata_version_prefers_release() {
@@ -5972,166 +4984,20 @@ mod tests {
     }
 
     #[test]
-    fn test_get_latest_version_falls_back_to_metadata_on_search_transport_error() {
-        let mut server = mockito::Server::new();
-        let metadata_mock = server
-            .mock("GET", "/maven2/org/ex/lib/maven-metadata.xml")
-            .with_status(200)
-            .with_body(
-                r#"<?xml version="1.0"?><metadata><versioning><release>3.2.1</release></versioning></metadata>"#,
-            )
-            .expect(1)
-            .create();
-
-        let collector = MavenCollector {
-            transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            // Port 1: nothing listens there, so this fails fast with a
-            // real transport-level connection error rather than a slow
-            // timeout, exercising the same FetchError::Transport path
-            // search.maven.org's outage produced in production.
-            search_base: "http://127.0.0.1:1".to_string(),
-            repo_base: format!("{}/maven2", server.url()),
-            http_cache: None,
-            refresh: false,
-            max_depth: 3,
-            max_roots: 10_000,
-            max_packages: 5_000,
-            delay_ms: 0,
-            graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
-        };
-
-        let mut delay = 1u64;
-        let result = collector.get_latest_version("org.ex", "lib", &mut delay);
-        assert_eq!(result.unwrap().0, "3.2.1");
-        metadata_mock.assert();
+    fn test_parse_metadata_version_falls_back_to_last_listed_version() {
+        // ant:ant-launcher on Central, verbatim apart from whitespace.
+        let xml = r#"<metadata><groupId>ant</groupId><artifactId>ant-launcher</artifactId>
+            <version>1.6</version><versioning><versions>
+            <version>1.6</version><version>1.6.1</version><version>1.6.5</version>
+            <version>1.7-SNAPSHOT</version>
+            </versions></versioning></metadata>"#;
+        assert_eq!(parse_metadata_version(xml), Some("1.6.5".to_string()));
     }
 
     #[test]
-    fn test_search_circuit_breaker_skips_search_after_first_transport_failure() {
-        // Once the search API has failed once in a run, subsequent lookups
-        // must skip straight to metadata.xml rather than re-paying the
-        // full retry+timeout cost per package.
-        let mut server = mockito::Server::new();
-        let metadata_mock = server
-            .mock("GET", mockito::Matcher::Regex(r"maven-metadata\.xml$".into()))
-            .with_status(200)
-            .with_body(
-                r#"<?xml version="1.0"?><metadata><versioning><release>1.0.0</release></versioning></metadata>"#,
-            )
-            .expect(2)
-            .create();
-
-        let collector = MavenCollector {
-            transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            search_base: "http://127.0.0.1:1".to_string(),
-            repo_base: format!("{}/maven2", server.url()),
-            http_cache: None,
-            refresh: false,
-            max_depth: 3,
-            max_roots: 10_000,
-            max_packages: 5_000,
-            delay_ms: 0,
-            graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
-        };
-
-        let mut delay = 1u64;
-        let r1 = collector.get_latest_version("org.ex", "one", &mut delay);
-        assert_eq!(r1.unwrap().0, "1.0.0");
-        assert!(collector.search_unavailable.get());
-
-        // Second call: search_base is still unreachable, but if the
-        // breaker didn't trip this would hang retrying against it before
-        // falling back. Bound the whole call in a thread with a short
-        // timeout so a regression fails the test instead of hanging it.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let repo_base = collector.repo_base.clone();
-        std::thread::spawn(move || {
-            let collector2 = MavenCollector {
-                transport: HttpTransport::new(),
-                search_transport: HttpTransport::new(),
-                search_base: "http://127.0.0.1:1".to_string(),
-                repo_base,
-                http_cache: None,
-                refresh: false,
-                max_depth: 3,
-                max_roots: 10_000,
-                max_packages: 5_000,
-                delay_ms: 0,
-                graph_uri: None,
-                search_unavailable: std::cell::Cell::new(true), // pre-tripped
-            };
-            let mut delay2 = 1u64;
-            let r2 = collector2.get_latest_version("org.ex", "two", &mut delay2);
-            tx.send(r2.map(|(v, _)| v)).unwrap();
-        });
-        let r2 = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("pre-tripped breaker must not hit the search API at all");
-        assert_eq!(r2.unwrap(), "1.0.0");
-
-        metadata_mock.assert();
-    }
-
-    /// A rate-limited search API must fail over to metadata.xml just like an
-    /// unreachable one. Before this, only `FetchError::Transport` tripped the
-    /// breaker, so a 429 re-paid the full 3-attempt retry cost on every single
-    /// package for the whole run.
-    #[test]
-    fn test_search_circuit_breaker_trips_on_rate_limit() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut server = mockito::Server::new();
-
-        let search_mock = server
-            .mock("GET", mockito::Matcher::Regex(r"solrsearch".into()))
-            .with_status(429)
-            // Keep the test fast: the cached path honours retry-after.
-            .with_header("retry-after", "0")
-            // The retry budget is an implementation detail; assert only that
-            // search was genuinely attempted before the breaker gave up on it.
-            .expect_at_least(1)
-            .create();
-        let metadata_mock = server
-            .mock("GET", "/maven2/org/ex/lib/maven-metadata.xml")
-            .with_status(200)
-            .with_body(
-                r#"<?xml version="1.0"?><metadata><versioning><release>7.7.7</release></versioning></metadata>"#,
-            )
-            .expect(1)
-            .create();
-
-        let collector = MavenCollector {
-            transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            search_base: server.url(),
-            repo_base: format!("{}/maven2", server.url()),
-            http_cache: Some(HttpCache::new(tmp.path().to_str().unwrap(), "maven").unwrap()),
-            refresh: false,
-            max_depth: 3,
-            max_roots: 10_000,
-            max_packages: 5_000,
-            delay_ms: 0,
-            graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
-        };
-
-        let mut delay = 1u64;
-        let result = collector.get_latest_version("org.ex", "lib", &mut delay);
-        assert_eq!(
-            result
-                .expect("429 from search must fall back to metadata.xml")
-                .0,
-            "7.7.7"
-        );
-        assert!(
-            collector.search_unavailable.get(),
-            "a rate-limited search API must trip the breaker for the rest of the run"
-        );
-        search_mock.assert();
-        metadata_mock.assert();
+    fn test_parse_metadata_version_falls_back_to_top_level_version() {
+        let xml = r#"<metadata><version>2.1</version><versioning></versioning></metadata>"#;
+        assert_eq!(parse_metadata_version(xml), Some("2.1".to_string()));
     }
 
     #[test]
@@ -6196,17 +5062,11 @@ mod tests {
     }
 
     /// A pinned root already knows its version, so collection must go
-    /// straight to the POM -- no search call, no metadata.xml call.
+    /// straight to the POM -- no metadata.xml call.
     #[test]
     fn test_pinned_seed_skips_version_resolution() {
         let mut server = mockito::Server::new();
 
-        let search_mock = server
-            .mock("GET", mockito::Matcher::Regex(r"solrsearch".into()))
-            .with_status(200)
-            .with_body(make_search_json("9.9.9"))
-            .expect(0)
-            .create();
         let metadata_mock = server
             .mock(
                 "GET",
@@ -6226,9 +5086,8 @@ mod tests {
             .expect(1)
             .create();
 
-        let mut collector = MavenCollector::new(server.url(), format!("{}/maven2", server.url()));
+        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
         collector.max_depth = 0;
-        collector.delay_ms = 0;
 
         let seeds = vec![MavenSeed::pinned("org.a", "art-a", "1.0")];
         let out = NamedTempFile::new().unwrap();
@@ -6240,117 +5099,8 @@ mod tests {
         );
         assert_eq!(result.unwrap().0, 1);
 
-        search_mock.assert();
         metadata_mock.assert();
         pom_mock.assert();
-    }
-
-    /// A 5xx from the search API must fail over as well.
-    ///
-    /// The breaker now delegates to `search_endpoint_is_refusing` rather than
-    /// `FetchError::is_retryable()`. Sharing `is_retryable()` read as keeping
-    /// "transient upstream failure" defined once, but the two questions are
-    /// not the same one: 403 means search is refusing us while repo1 is fine,
-    /// which is a fallback signal and not a retry signal. The intended set is
-    /// pinned by tests rather than by that delegation: 429 and transport have
-    /// their own, this covers 5xx,
-    /// `search_403_trips_the_breaker_and_falls_back_to_metadata` covers the
-    /// case the reuse missed, and `..._does_not_trip_on_not_found` pins the
-    /// negative. Together they fail loudly if that set ever shifts.
-    #[test]
-    fn test_search_circuit_breaker_trips_on_server_error() {
-        let mut server = mockito::Server::new();
-
-        let search_mock = server
-            .mock("GET", mockito::Matcher::Regex(r"solrsearch".into()))
-            .with_status(503)
-            .expect_at_least(1)
-            .create();
-        let metadata_mock = server
-            .mock("GET", "/maven2/org/ex/lib/maven-metadata.xml")
-            .with_status(200)
-            .with_body(
-                r#"<?xml version="1.0"?><metadata><versioning><release>5.0.3</release></versioning></metadata>"#,
-            )
-            .expect(1)
-            .create();
-
-        let collector = MavenCollector {
-            transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            search_base: server.url(),
-            repo_base: format!("{}/maven2", server.url()),
-            http_cache: None,
-            refresh: false,
-            max_depth: 3,
-            max_roots: 10_000,
-            max_packages: 5_000,
-            delay_ms: 0,
-            graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
-        };
-
-        let mut delay = 1u64;
-        let result = collector.get_latest_version("org.ex", "lib", &mut delay);
-        assert_eq!(
-            result
-                .expect("5xx from search must fall back to metadata.xml")
-                .0,
-            "5.0.3"
-        );
-        assert!(
-            collector.search_unavailable.get(),
-            "a 5xx search API must trip the breaker for the rest of the run"
-        );
-        search_mock.assert();
-        metadata_mock.assert();
-    }
-
-    /// The breaker must stay armed only for transient failures. A 404 means
-    /// the coordinate genuinely does not exist -- metadata.xml would 404 too,
-    /// so falling back would double the request count for no benefit and
-    /// would wrongly disable search for every later package in the run.
-    #[test]
-    fn test_search_circuit_breaker_does_not_trip_on_not_found() {
-        let mut server = mockito::Server::new();
-
-        let search_mock = server
-            .mock("GET", mockito::Matcher::Regex(r"solrsearch".into()))
-            .with_status(404)
-            .create();
-        let metadata_mock = server
-            .mock("GET", "/maven2/org/ex/ghost/maven-metadata.xml")
-            .with_status(200)
-            .with_body(
-                r#"<?xml version="1.0"?><metadata><versioning><release>9.9.9</release></versioning></metadata>"#,
-            )
-            .expect(0)
-            .create();
-
-        let collector = MavenCollector {
-            transport: HttpTransport::new(),
-            search_transport: HttpTransport::new(),
-            search_base: server.url(),
-            repo_base: format!("{}/maven2", server.url()),
-            http_cache: None,
-            refresh: false,
-            max_depth: 3,
-            max_roots: 10_000,
-            max_packages: 5_000,
-            delay_ms: 0,
-            graph_uri: None,
-            search_unavailable: std::cell::Cell::new(false),
-        };
-
-        let mut delay = 1u64;
-        let result = collector.get_latest_version("org.ex", "ghost", &mut delay);
-        assert!(result.is_err(), "a 404 coordinate must stay an error");
-        assert!(
-            !collector.search_unavailable.get(),
-            "a 404 is not a search outage and must not disable search"
-        );
-        search_mock.assert();
-        metadata_mock.assert();
     }
 
     #[test]
@@ -6358,10 +5108,7 @@ mod tests {
         use std::io::Read;
         use tempfile::NamedTempFile;
 
-        let collector = MavenCollector::new(
-            "https://search.maven.org".to_string(),
-            "https://repo1.maven.org/maven2".to_string(),
-        );
+        let collector = MavenCollector::new("https://repo1.maven.org/maven2".to_string());
         let pom = PomMetadata {
             group_id: "com.example".to_string(),
             artifact_id: "example-lib".to_string(),
@@ -6391,5 +5138,142 @@ mod tests {
         // The hub is discoverable via upstreamRepository/projectRepository
         // joining through the shared repo URI instead.
         assert!(!content.contains("hasUpstreamProject"));
+    }
+
+    // ── Revalidation: every cached entry is asked about on every use ──
+
+    fn revalidating_collector(server: &mockito::Server, cache_dir: &str) -> MavenCollector {
+        MavenCollector::new(format!("{}/maven2", server.url()))
+            .with_cache(cache_dir)
+            .unwrap()
+    }
+
+    #[test]
+    fn every_fetch_revalidates_metadata_and_pom_with_their_etags() {
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let meta_path = "/maven2/org/ns/lib/maven-metadata.xml";
+        let pom_path = "/maven2/org/ns/lib/1.0/lib-1.0.pom";
+
+        let meta_200 = server
+            .mock("GET", meta_path)
+            .match_header("If-None-Match", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("etag", "\"meta-1\"")
+            .with_body(make_metadata_xml("1.0"))
+            .expect(1)
+            .create();
+        let meta_304 = server
+            .mock("GET", meta_path)
+            .match_header("If-None-Match", "\"meta-1\"")
+            .with_status(304)
+            .expect(2)
+            .create();
+        let pom_200 = server
+            .mock("GET", pom_path)
+            .match_header("If-None-Match", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("etag", "\"pom-1\"")
+            .with_body(make_pom_xml("org.ns", "lib", "1.0", &[]))
+            .expect(1)
+            .create();
+        let pom_304 = server
+            .mock("GET", pom_path)
+            .match_header("If-None-Match", "\"pom-1\"")
+            .with_status(304)
+            .expect(2)
+            .create();
+
+        let collector = revalidating_collector(&server, tmp.path().to_str().unwrap());
+        for _ in 0..3 {
+            let pom = collector.fetch_artifact("org.ns", "lib").unwrap();
+            assert_eq!(pom.version, "1.0");
+        }
+
+        meta_200.assert();
+        meta_304.assert();
+        pom_200.assert();
+        pom_304.assert();
+    }
+
+    #[test]
+    fn a_fresh_cache_entry_is_still_revalidated() {
+        // A release POM is cached with no expiry. It is still not served
+        // without asking: the request carries its ETag, and only a 304 lets
+        // the cached body through.
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_str().unwrap();
+        let url = format!("{}/maven2/org/f/lib/1.0/lib-1.0.pom", server.url());
+        HttpCache::new(cache_dir, "maven-pom")
+            .unwrap()
+            .put(
+                &url,
+                make_pom_xml("org.f", "lib", "1.0", &[]).as_bytes(),
+                Some("\"pom-f\""),
+                200,
+                None,
+            )
+            .unwrap();
+
+        let revalidate = server
+            .mock("GET", "/maven2/org/f/lib/1.0/lib-1.0.pom")
+            .match_header("If-None-Match", "\"pom-f\"")
+            .with_status(304)
+            .expect(1)
+            .create();
+
+        let collector = revalidating_collector(&server, cache_dir);
+        let pom = collector.fetch_pom("org.f", "lib", "1.0").unwrap();
+        assert_eq!(pom.group_id, "org.f");
+        revalidate.assert();
+    }
+
+    #[test]
+    fn a_changed_entry_replaces_the_cached_body() {
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = "/maven2/org/c/lib/maven-metadata.xml";
+
+        let first = server
+            .mock("GET", path)
+            .match_header("If-None-Match", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("etag", "\"v1\"")
+            .with_body(make_metadata_xml("1.0"))
+            .expect(1)
+            .create();
+        let changed = server
+            .mock("GET", path)
+            .match_header("If-None-Match", "\"v1\"")
+            .with_status(200)
+            .with_header("etag", "\"v2\"")
+            .with_body(make_metadata_xml("2.0"))
+            .expect(1)
+            .create();
+
+        let collector = revalidating_collector(&server, tmp.path().to_str().unwrap());
+        assert_eq!(collector.get_latest_version("org.c", "lib").unwrap(), "1.0");
+        assert_eq!(collector.get_latest_version("org.c", "lib").unwrap(), "2.0");
+        first.assert();
+        changed.assert();
+    }
+
+    #[test]
+    fn a_cached_404_is_asked_again() {
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = server
+            .mock("GET", "/maven2/org/gone/lib/maven-metadata.xml")
+            .with_status(404)
+            .expect(2)
+            .create();
+
+        let collector = revalidating_collector(&server, tmp.path().to_str().unwrap());
+        for _ in 0..2 {
+            let err = collector.get_latest_version("org.gone", "lib").unwrap_err();
+            assert!(matches!(err, FetchError::NotFound { .. }), "got: {}", err);
+        }
+        missing.assert();
     }
 }

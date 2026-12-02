@@ -689,12 +689,6 @@ enum Commands {
         #[arg(long)]
         endpoint: Option<String>,
 
-        /// Maven search API base URL. Used only to resolve unpinned seeds; on a
-        /// transient failure (429/5xx/transport) collection falls back to
-        /// maven-metadata.xml under --repo-base for the rest of the run.
-        #[arg(long, default_value = "https://search.maven.org")]
-        search_base: String,
-
         /// Maven repository base URL
         #[arg(long, default_value = "https://repo1.maven.org/maven2")]
         repo_base: String,
@@ -703,11 +697,13 @@ enum Commands {
         #[arg(short, long, required = true)]
         output: String,
 
-        /// Cache directory for HTTP responses
+        /// Cache directory for HTTP responses. Every cached entry is
+        /// revalidated with its ETag on every use; a 304 serves it.
         #[arg(long)]
         cache_dir: Option<String>,
 
-        /// Force cache refresh (bypass fresh entries, re-fetch from network)
+        /// No effect: Maven revalidates every cached entry on every use.
+        /// Accepted so existing invocations keep working.
         #[arg(long)]
         cache_refresh: bool,
 
@@ -722,10 +718,6 @@ enum Commands {
         /// Maximum total packages to schedule for fetching
         #[arg(long, default_value = "5000")]
         max_packages: usize,
-
-        /// Courtesy delay between network requests in milliseconds
-        #[arg(long, default_value = "500")]
-        delay_ms: u64,
     },
 
     /// Collect CPAN distributions from MetaCPAN
@@ -2577,15 +2569,13 @@ fn main() {
         Commands::Maven {
             packages_file,
             endpoint,
-            search_base,
             repo_base,
             output,
             cache_dir,
-            cache_refresh,
+            cache_refresh: _,
             max_depth,
             max_roots,
             max_packages,
-            delay_ms,
         } => {
             eprintln!("=== PackageGraph Maven Collector ===");
             eprintln!("Output: {}", output);
@@ -2611,7 +2601,7 @@ fn main() {
                     cache_dir.as_ref().and_then(
                         |dir| match pg_collect::http_cache::HttpCache::new(dir, "maven") {
                             Ok(c) => {
-                                eprintln!("Cache: {} (refresh={})", dir, cache_refresh);
+                                eprintln!("Cache: {} (revalidating every entry)", dir);
                                 Some(c)
                             }
                             Err(e) => {
@@ -2623,22 +2613,19 @@ fn main() {
                             }
                         },
                     );
-                let mut collector = MavenCollector::new(search_base, repo_base);
+                let mut collector = MavenCollector::new(repo_base);
                 if let Some(cache) = http_cache {
                     collector.set_cache(cache);
                 }
-                let mut collector = collector
-                    .with_refresh(cache_refresh)
-                    .with_graph(graph_uri.clone());
+                let mut collector = collector.with_graph(graph_uri.clone());
                 collector.max_depth = max_depth;
                 collector.max_roots = max_roots;
                 collector.max_packages = max_packages;
-                collector.delay_ms = delay_ms;
 
                 if max_depth > 0 {
                     eprintln!(
-                        "Traversal: depth={}, max_roots={}, max_packages={}, delay={}ms",
-                        max_depth, max_roots, max_packages, delay_ms
+                        "Traversal: depth={}, max_roots={}, max_packages={}",
+                        max_depth, max_roots, max_packages
                     );
                 }
 
