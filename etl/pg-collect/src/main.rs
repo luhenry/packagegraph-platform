@@ -711,10 +711,6 @@ enum Commands {
         #[arg(long, default_value = "3")]
         max_depth: u32,
 
-        /// Maximum number of seed roots to process
-        #[arg(long, default_value = "10000")]
-        max_roots: usize,
-
         /// Maximum total packages to schedule for fetching
         #[arg(long, default_value = "5000")]
         max_packages: usize,
@@ -2574,7 +2570,6 @@ fn main() {
             cache_dir,
             cache_refresh: _,
             max_depth,
-            max_roots,
             max_packages,
         } => {
             eprintln!("=== PackageGraph Maven Collector ===");
@@ -2585,11 +2580,6 @@ fn main() {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "max-packages must be > 0",
-                ))
-            } else if max_roots == 0 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "max-roots must be > 0",
                 ))
             } else if !pg_collect::maven::is_maven_central(&repo_base) {
                 Err(std::io::Error::new(
@@ -2619,13 +2609,12 @@ fn main() {
                 }
                 let mut collector = collector.with_graph(graph_uri.clone());
                 collector.max_depth = max_depth;
-                collector.max_roots = max_roots;
                 collector.max_packages = max_packages;
 
                 if max_depth > 0 {
                     eprintln!(
-                        "Traversal: depth={}, max_roots={}, max_packages={}",
-                        max_depth, max_roots, max_packages
+                        "Traversal: depth={}, max_packages={}",
+                        max_depth, max_packages
                     );
                 }
 

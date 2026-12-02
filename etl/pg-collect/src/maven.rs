@@ -34,7 +34,6 @@ pub struct MavenCollector {
     repo_base: String,
     http_cache: Option<HttpCache>,
     pub max_depth: u32,
-    pub max_roots: usize,
     pub max_packages: usize,
     pub graph_uri: Option<String>,
 }
@@ -180,7 +179,6 @@ impl MavenCollector {
             repo_base,
             http_cache: None,
             max_depth: 3,
-            max_roots: 10_000,
             max_packages: 5_000,
             graph_uri: None,
         }
@@ -657,7 +655,6 @@ impl MavenCollector {
             non_traversable_special: 0,
             skipped_depth: 0,
             skipped_limit: 0,
-            skipped_roots: 0,
         };
 
         // Deduplicate roots preserving order.
@@ -680,10 +677,6 @@ impl MavenCollector {
         // Root resolution phase
         for (idx, seed) in unique_seeds.iter().enumerate() {
             let (group, artifact) = (&seed.group_id, &seed.artifact_id);
-            if idx >= self.max_roots {
-                state.skipped_roots += unique_seeds.len() - idx;
-                break;
-            }
             // Finding 5: count ALL remaining roots when limit hit
             if state.scheduled.len() >= self.max_packages {
                 state.skipped_limit += unique_seeds.len() - idx;
@@ -853,7 +846,6 @@ impl MavenCollector {
         );
         eprintln!("Skipped (depth):      {}", state.skipped_depth);
         eprintln!("Skipped (limit):      {}", state.skipped_limit);
-        eprintln!("Skipped (roots):      {}", state.skipped_roots);
 
         // Error rate check (threshold 20%)
         let root_rate = if state.roots_resolved > 0 {
@@ -896,7 +888,6 @@ struct TraversalState {
     non_traversable_special: usize,
     skipped_depth: usize,
     skipped_limit: usize,
-    skipped_roots: usize,
 }
 
 fn try_enqueue(
@@ -2333,7 +2324,6 @@ mod tests {
             repo_base: format!("{}/maven2", server.url()),
             http_cache: Some(HttpCache::with_clock(cache_dir, "maven", clock.clone()).unwrap()),
             max_depth: 3,
-            max_roots: 10_000,
             max_packages: 5_000,
             graph_uri: None,
         };
@@ -4114,7 +4104,6 @@ mod tests {
             non_traversable_special: 0,
             skipped_depth: 0,
             skipped_limit: 0,
-            skipped_roots: 0,
         };
         try_enqueue(&mut state, "g", "a", "1.0", 1, 1, 100);
         assert_eq!(state.queue.len(), 1);
@@ -4142,7 +4131,6 @@ mod tests {
             non_traversable_special: 0,
             skipped_depth: 0,
             skipped_limit: 0,
-            skipped_roots: 0,
         };
         try_enqueue(&mut state, "g", "a", "1.0", 0, 3, 100);
         try_enqueue(&mut state, "g", "a", "1.0", 0, 3, 100);
@@ -4169,7 +4157,6 @@ mod tests {
             non_traversable_special: 0,
             skipped_depth: 0,
             skipped_limit: 0,
-            skipped_roots: 0,
         };
         try_enqueue(&mut state, "g", "a", "1.0", 0, 3, 2);
         try_enqueue(&mut state, "g", "b", "1.0", 0, 3, 2);
@@ -4198,7 +4185,6 @@ mod tests {
             non_traversable_special: 0,
             skipped_depth: 0,
             skipped_limit: 0,
-            skipped_roots: 0,
         };
         try_enqueue(&mut state, "g", "a", "1.0", 0, 0, 100);
         assert_eq!(state.queue.len(), 1);
@@ -4226,7 +4212,6 @@ mod tests {
             non_traversable_special: 0,
             skipped_depth: 0,
             skipped_limit: 0,
-            skipped_roots: 0,
         };
         try_enqueue(&mut state, "g", "A", "1.0", 0, 3, 100);
         try_enqueue(&mut state, "g", "B", "1.0", 1, 3, 100);
@@ -4254,7 +4239,6 @@ mod tests {
             non_traversable_special: 0,
             skipped_depth: 0,
             skipped_limit: 0,
-            skipped_roots: 0,
         };
         for i in 0..100 {
             try_enqueue(&mut state, "g", &format!("dep-{}", i), "1.0", 1, 3, 5);
@@ -4606,51 +4590,7 @@ mod tests {
     }
 
     #[test]
-    fn test_recursive_max_roots_boundary() {
-        let mut server = mockito::Server::new();
-        let _s = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"maven-metadata\.xml".into()),
-            )
-            .with_status(200)
-            .with_body(make_metadata_xml("1.0"))
-            .expect(2)
-            .create();
-        let _p1 = server
-            .mock("GET", "/maven2/org/a/a1/1.0/a1-1.0.pom")
-            .with_status(200)
-            .with_body(make_pom_xml("org.a", "a1", "1.0", &[]))
-            .create();
-        let _p2 = server
-            .mock("GET", "/maven2/org/a/a2/1.0/a2-1.0.pom")
-            .with_status(200)
-            .with_body(make_pom_xml("org.a", "a2", "1.0", &[]))
-            .create();
-        let p3 = server
-            .mock("GET", "/maven2/org/a/a3/1.0/a3-1.0.pom")
-            .expect(0)
-            .create();
-
-        let mut collector = MavenCollector::new(format!("{}/maven2", server.url()));
-        collector.max_depth = 0;
-        collector.max_roots = 2;
-
-        let seeds = vec![
-            MavenSeed::unpinned("org.a", "a1"),
-            MavenSeed::unpinned("org.a", "a2"),
-            MavenSeed::unpinned("org.a", "a3"),
-        ];
-        let out = NamedTempFile::new().unwrap();
-        let result = collector.collect_recursive(seeds, out.path().to_str().unwrap());
-        assert!(result.is_ok());
-        let (packages, _) = result.unwrap();
-        assert_eq!(packages, 2);
-        p3.assert();
-    }
-
-    #[test]
-    fn test_recursive_skipped_roots_count_all_remaining() {
+    fn test_recursive_max_packages_skips_remaining_roots() {
         // Finding 5: 10 roots, max_packages=2 → skipped count should be 8
         let mut server = mockito::Server::new();
         let _s = server
@@ -4920,14 +4860,11 @@ mod tests {
     fn test_traversal_fields_wired_to_collector() {
         let mut collector = MavenCollector::new("https://repo1.maven.org/maven2".into());
         assert_eq!(collector.max_depth, 3);
-        assert_eq!(collector.max_roots, 10_000);
         assert_eq!(collector.max_packages, 5_000);
 
         collector.max_depth = 0;
-        collector.max_roots = 50;
         collector.max_packages = 100;
         assert_eq!(collector.max_depth, 0);
-        assert_eq!(collector.max_roots, 50);
         assert_eq!(collector.max_packages, 100);
     }
 
