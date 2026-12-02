@@ -10,7 +10,8 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Result};
+use std::io::{BufRead, BufReader, Result, Write};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 /// Collects Maven Central POMs, walking dependencies breadth-first.
@@ -29,12 +30,19 @@ use std::time::Duration;
 /// no ETag, so it could never be revalidated, and it throttles programmatic
 /// use with 403s (1794 of them in one 2148-root run) while repo1 kept
 /// answering 200.
+/// Default number of worker threads. Every request is a revalidation round
+/// trip to a CDN, so a worker spends almost all of its time waiting on the
+/// network -- the same reasoning as npm and PyPI.
+pub const DEFAULT_FETCH_THREADS: usize = 32;
+
 pub struct MavenCollector {
     transport: HttpTransport,
     repo_base: String,
     http_cache: Option<HttpCache>,
     pub max_depth: u32,
     pub max_packages: usize,
+    /// Worker threads resolving roots and fetching POMs in parallel.
+    pub threads: usize,
     pub graph_uri: Option<String>,
 }
 
@@ -180,8 +188,15 @@ impl MavenCollector {
             http_cache: None,
             max_depth: 3,
             max_packages: 5_000,
+            threads: DEFAULT_FETCH_THREADS,
             graph_uri: None,
         }
+    }
+
+    /// Set the number of worker threads (at least one).
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
+        self
     }
 
     pub fn with_graph(mut self, graph_uri: Option<String>) -> Self {
@@ -236,6 +251,201 @@ impl MavenCollector {
     pub fn collect(&self, packages_file: &str, output_path: &str) -> Result<(usize, usize)> {
         let seeds = read_maven_seed_file(packages_file)?;
         self.collect_recursive(seeds, output_path)
+    }
+
+    /// One worker: take an item under the lock, do its network round trip
+    /// and render its triples outside the lock, then commit the results and
+    /// queue what it discovered under the lock. Returns when the queue is
+    /// empty and no other worker can add to it, or when a write failed.
+    fn worker(&self, shared: &Mutex<Shared>, idle: &Condvar) {
+        loop {
+            // ── Take work, or finish ─────────────────────────────────────
+            let work = {
+                let mut sh = shared.lock().unwrap();
+                let work = loop {
+                    if sh.stop {
+                        return;
+                    }
+                    if let Some(w) = sh.traversal.queue.pop_front() {
+                        break w;
+                    }
+                    if sh.active_workers == 0 {
+                        // This depth is done. Start the next one, or finish.
+                        let t = &mut sh.traversal;
+                        if t.next.is_empty() {
+                            idle.notify_all();
+                            return;
+                        }
+                        std::mem::swap(&mut t.queue, &mut t.next);
+                        t.level += 1;
+                        idle.notify_all();
+                        continue;
+                    }
+                    sh = idle.wait(sh).unwrap();
+                };
+                // Once max_packages is scheduled, a root could not be queued
+                // anyway: count it as skipped without asking the network.
+                if matches!(work, Work::Resolve { .. })
+                    && sh.traversal.scheduled.len() >= self.max_packages
+                {
+                    sh.traversal.skipped_limit += 1;
+                    continue;
+                }
+                sh.active_workers += 1;
+                sh.processed += 1;
+                if sh.processed.is_multiple_of(500) {
+                    eprintln!(
+                        "Progress: depth {}, {} roots resolved, {} fetched, {} scheduled, queue={}+{}",
+                        sh.traversal.level,
+                        sh.traversal.roots_resolved,
+                        sh.total_packages,
+                        sh.traversal.scheduled.len(),
+                        sh.traversal.queue.len(),
+                        sh.traversal.next.len()
+                    );
+                }
+                work
+            };
+
+            // ── Network and rendering, outside the lock ─────────────────
+            match work {
+                Work::Resolve { group, artifact } => {
+                    let resolved = self.get_latest_version(&group, &artifact);
+                    let mut sh = shared.lock().unwrap();
+                    let sh = &mut *sh;
+                    sh.traversal.roots_resolved += 1;
+                    match resolved {
+                        Ok(version) => {
+                            let before = sh.traversal.queue.len();
+                            try_enqueue(
+                                &mut sh.traversal,
+                                &group,
+                                &artifact,
+                                &version,
+                                0,
+                                self.max_depth,
+                                self.max_packages,
+                            );
+                            if sh.traversal.queue.len() > before {
+                                idle.notify_one();
+                            }
+                        }
+                        Err(e) => {
+                            sh.traversal.root_resolution_failures += 1;
+                            eprintln!("  Root resolution failed for {}:{}: {}", group, artifact, e);
+                        }
+                    }
+                }
+                Work::Fetch {
+                    group,
+                    artifact,
+                    version,
+                    depth,
+                } => {
+                    let fetched = self.fetch_pom(&group, &artifact, &version);
+                    let rendered = fetched.map(|pom| {
+                        let part = shared.lock().unwrap().writer.part();
+                        self.render_pom(part, &pom)
+                    });
+
+                    let mut sh = shared.lock().unwrap();
+                    let sh = &mut *sh;
+                    match rendered {
+                        Ok(Ok(r)) => match sh.writer.absorb(r.part) {
+                            Ok(duplicates) => {
+                                let t = &mut sh.traversal;
+                                t.fetched_ok += 1;
+                                t.non_emittable_unresolved += r.non_emittable;
+                                t.non_traversable_snapshot += r.snapshot;
+                                t.non_traversable_range += r.range;
+                                t.non_traversable_unresolved += r.unresolved;
+                                t.non_traversable_special += r.special;
+                                sh.total_packages += 1;
+                                sh.total_triples += r.triples - duplicates;
+                                // Depth + 1 goes to the next level's queue: no
+                                // one to wake until this level is drained.
+                                for (g, a, v) in &r.next {
+                                    try_enqueue(
+                                        t,
+                                        g,
+                                        a,
+                                        v,
+                                        depth + 1,
+                                        self.max_depth,
+                                        self.max_packages,
+                                    );
+                                }
+                            }
+                            Err(e) => sh.fail(e, idle),
+                        },
+                        Ok(Err(e)) => sh.fail(e, idle),
+                        Err(e) => {
+                            *sh.traversal
+                                .fetch_errors
+                                .entry(e.classification().to_string())
+                                .or_insert(0) += 1;
+                            eprintln!("  Error fetching {}:{}:{}: {}", group, artifact, version, e);
+                        }
+                    }
+                }
+            }
+
+            // ── Done with this item ──────────────────────────────────────
+            let mut sh = shared.lock().unwrap();
+            sh.active_workers -= 1;
+            // Going idle with nothing queued may end the walk: wake the
+            // blocked workers so they can see it.
+            if sh.traversal.queue.is_empty() {
+                idle.notify_all();
+            }
+        }
+    }
+
+    /// Render one POM -- its package triples and every emittable dependency
+    /// edge -- into `part`, and list the dependencies to walk next.
+    fn render_pom(
+        &self,
+        mut part: NTriplesWriter<Vec<u8>>,
+        pom: &PomMetadata,
+    ) -> Result<RenderedPom> {
+        let (mut triples, pkg_uri) = self.emit_package_metadata(&mut part, pom)?;
+        let mut r = RenderedPom {
+            part: NTriplesWriter::new(Vec::new()),
+            triples: 0,
+            next: Vec::new(),
+            non_emittable: 0,
+            snapshot: 0,
+            range: 0,
+            unresolved: 0,
+            special: 0,
+        };
+        for (ordinal, dep) in pom.dependencies.iter().enumerate() {
+            let resolved = resolve_dependency(pom, dep);
+            if !resolved.is_emittable {
+                r.non_emittable += 1;
+                continue;
+            }
+            triples += self.emit_resolved_dep(&mut part, &pkg_uri, ordinal, dep, &resolved)?;
+
+            // Traverse only compile/runtime, non-optional
+            if !should_traverse_resolved(&resolved) {
+                continue;
+            }
+            match &resolved.version_class {
+                VersionClass::ConcreteVersion(cv) => r.next.push((
+                    resolved.group_id.clone(),
+                    resolved.artifact_id.clone(),
+                    cv.clone(),
+                )),
+                VersionClass::Snapshot(_) => r.snapshot += 1,
+                VersionClass::VersionRange(_) => r.range += 1,
+                VersionClass::UnresolvedProperty(_) | VersionClass::NoVersion => r.unresolved += 1,
+                VersionClass::SpecialToken(_) => r.special += 1,
+            }
+        }
+        r.part = part;
+        r.triples = triples;
+        Ok(r)
     }
 
     fn emit_distribution_metadata(&self, writer: &mut NTriplesWriter) -> Result<usize> {
@@ -378,9 +588,9 @@ impl MavenCollector {
 
     /// Emit package metadata triples (everything except dependencies).
     /// Returns (triples_count, pkg_uri) so callers can emit deps separately.
-    fn emit_package_metadata(
+    fn emit_package_metadata<W: Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         pom: &PomMetadata,
     ) -> Result<(usize, String)> {
         let name = format!("{}/{}", pom.group_id, pom.artifact_id);
@@ -492,9 +702,9 @@ impl MavenCollector {
     /// Emit all triples for an artifact (package metadata + all dependencies).
     /// Dependencies are resolved through pom.properties before emission.
     #[allow(dead_code)] // used by tests
-    fn emit_artifact_triples(
+    fn emit_artifact_triples<W: Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         pom: &PomMetadata,
     ) -> Result<usize> {
         let (mut triples, pkg_uri) = self.emit_package_metadata(writer, pom)?;
@@ -514,9 +724,9 @@ impl MavenCollector {
     ///
     /// Takes both the raw `PomDependency` (for dep_identity blank node key)
     /// and the `ResolvedDependency` (for target URI and emitted values).
-    fn emit_resolved_dep(
+    fn emit_resolved_dep<W: Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         pkg_uri: &str,
         ordinal: usize,
         raw_dep: &PomDependency,
@@ -640,6 +850,8 @@ impl MavenCollector {
 
         let mut state = TraversalState {
             queue: VecDeque::new(),
+            next: VecDeque::new(),
+            level: 0,
             scheduled: HashSet::new(),
             roots_provided: seeds.len(),
             roots_unique: 0,
@@ -674,135 +886,64 @@ impl MavenCollector {
             state.roots_provided, state.roots_unique
         );
 
-        // Root resolution phase
-        for (idx, seed) in unique_seeds.iter().enumerate() {
-            let (group, artifact) = (&seed.group_id, &seed.artifact_id);
-            // Finding 5: count ALL remaining roots when limit hit
-            if state.scheduled.len() >= self.max_packages {
-                state.skipped_limit += unique_seeds.len() - idx;
-                break;
-            }
-
-            // A pinned seed already carries its version, so there is nothing
-            // to resolve -- skip the network round-trip entirely.
-            if let Some(version) = &seed.version {
-                state.roots_resolved += 1;
-                state.roots_pinned += 1;
-                try_enqueue(
-                    &mut state,
-                    group,
-                    artifact,
-                    version,
-                    0,
-                    self.max_depth,
-                    self.max_packages,
-                );
-                continue;
-            }
-
-            match self.get_latest_version(group, artifact) {
-                Ok(version) => {
+        // Pinned roots go straight to the fetch queue; unpinned ones are
+        // resolved by the workers, interleaved with POM fetches, so the walk
+        // starts as soon as the first root resolves.
+        for seed in &unique_seeds {
+            match &seed.version {
+                Some(version) => {
                     state.roots_resolved += 1;
+                    state.roots_pinned += 1;
                     try_enqueue(
                         &mut state,
-                        group,
-                        artifact,
-                        &version,
+                        &seed.group_id,
+                        &seed.artifact_id,
+                        version,
                         0,
                         self.max_depth,
                         self.max_packages,
                     );
                 }
-                Err(_e) => {
-                    state.root_resolution_failures += 1;
-                    state.roots_resolved += 1;
-                    eprintln!(
-                        "  Root resolution failed for {}:{}: {}",
-                        group, artifact, _e
-                    );
-                }
+                None => state.queue.push_back(Work::Resolve {
+                    group: seed.group_id.clone(),
+                    artifact: seed.artifact_id.clone(),
+                }),
             }
         }
 
-        let mut total_packages = 0usize;
-        let mut total_triples = 0usize;
+        eprintln!("Workers: {}", self.threads);
+        let shared = Mutex::new(Shared {
+            traversal: state,
+            writer,
+            total_packages: 0,
+            total_triples: 0,
+            processed: 0,
+            active_workers: 0,
+            stop: false,
+            write_error: None,
+        });
+        // Signalled when work is queued or a worker goes idle, so blocked
+        // workers re-check for work or for the end of the walk.
+        let idle = Condvar::new();
 
-        // BFS traversal loop
-        while let Some((g, a, v, depth)) = state.queue.pop_front() {
-            if (total_packages + 1) % 100 == 0 {
-                eprintln!(
-                    "Progress: {} fetched, {} scheduled, queue={}",
-                    total_packages,
-                    state.scheduled.len(),
-                    state.queue.len()
-                );
-            }
+        // `broadcast` returns once every worker has, so the closure can
+        // borrow `self`, `shared` and `idle` off the stack.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.threads)
+            .build()
+            .map_err(std::io::Error::other)?;
+        pool.broadcast(|_ctx| self.worker(&shared, &idle));
 
-            match self.fetch_pom(&g, &a, &v) {
-                Ok(pom) => {
-                    state.fetched_ok += 1;
-
-                    // Emit package metadata (without deps)
-                    let (pkg_triples, pkg_uri) = self.emit_package_metadata(&mut writer, &pom)?;
-                    total_triples += pkg_triples;
-                    total_packages += 1;
-
-                    // Process dependencies via ResolvedDependency
-                    for (ordinal, dep) in pom.dependencies.iter().enumerate() {
-                        let resolved = resolve_dependency(&pom, dep);
-
-                        if !resolved.is_emittable {
-                            state.non_emittable_unresolved += 1;
-                            continue;
-                        }
-
-                        // Emit dependency triples
-                        total_triples +=
-                            self.emit_resolved_dep(&mut writer, &pkg_uri, ordinal, dep, &resolved)?;
-
-                        // Traverse only compile/runtime, non-optional
-                        if !should_traverse_resolved(&resolved) {
-                            continue;
-                        }
-
-                        match &resolved.version_class {
-                            VersionClass::ConcreteVersion(cv) => {
-                                try_enqueue(
-                                    &mut state,
-                                    &resolved.group_id,
-                                    &resolved.artifact_id,
-                                    cv,
-                                    depth + 1,
-                                    self.max_depth,
-                                    self.max_packages,
-                                );
-                            }
-                            VersionClass::Snapshot(_) => {
-                                state.non_traversable_snapshot += 1;
-                            }
-                            VersionClass::VersionRange(_) => {
-                                state.non_traversable_range += 1;
-                            }
-                            VersionClass::UnresolvedProperty(_) => {
-                                state.non_traversable_unresolved += 1;
-                            }
-                            VersionClass::SpecialToken(_) => {
-                                state.non_traversable_special += 1;
-                            }
-                            VersionClass::NoVersion => {
-                                state.non_traversable_unresolved += 1;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    *state
-                        .fetch_errors
-                        .entry(e.classification().to_string())
-                        .or_insert(0) += 1;
-                    eprintln!("  Error fetching {}:{}:{}: {}", g, a, v, e);
-                }
-            }
+        let Shared {
+            traversal: state,
+            mut writer,
+            total_packages,
+            total_triples,
+            write_error,
+            ..
+        } = shared.into_inner().unwrap();
+        if let Some(e) = write_error {
+            return Err(e);
         }
 
         writer.flush()?;
@@ -846,6 +987,7 @@ impl MavenCollector {
         );
         eprintln!("Skipped (depth):      {}", state.skipped_depth);
         eprintln!("Skipped (limit):      {}", state.skipped_limit);
+        eprintln!("Requests:             {}", self.transport.stats());
 
         // Error rate check (threshold 20%)
         let root_rate = if state.roots_resolved > 0 {
@@ -871,8 +1013,71 @@ impl MavenCollector {
     }
 }
 
+/// One item of work in the shared queue.
+enum Work {
+    /// An unpinned root: resolve its newest version from `maven-metadata.xml`.
+    Resolve { group: String, artifact: String },
+    /// A coordinate whose POM to fetch, `depth` hops from the roots.
+    Fetch {
+        group: String,
+        artifact: String,
+        version: String,
+        depth: u32,
+    },
+}
+
+/// Everything the workers share, behind one mutex. Network round trips and
+/// rendering happen outside it; workers hold it only to take work and to
+/// commit results.
+struct Shared {
+    traversal: TraversalState,
+    writer: NTriplesWriter,
+    total_packages: usize,
+    total_triples: usize,
+    /// Items taken so far, for progress reporting.
+    processed: usize,
+    /// Workers holding an item: they may still queue more work, so the walk
+    /// is over only when the queue is empty and this is zero.
+    active_workers: usize,
+    /// Set on a write error, telling every worker to stop.
+    stop: bool,
+    /// The first write error, returned once the workers have drained.
+    write_error: Option<std::io::Error>,
+}
+
+impl Shared {
+    fn fail(&mut self, e: std::io::Error, idle: &Condvar) {
+        if self.write_error.is_none() {
+            self.write_error = Some(e);
+        }
+        self.stop = true;
+        idle.notify_all();
+    }
+}
+
+/// One POM rendered by a worker, waiting to be committed.
+struct RenderedPom {
+    part: NTriplesWriter<Vec<u8>>,
+    triples: usize,
+    /// Concrete dependencies to walk next.
+    next: Vec<(String, String, String)>,
+    non_emittable: usize,
+    snapshot: usize,
+    range: usize,
+    unresolved: usize,
+    special: usize,
+}
+
 struct TraversalState {
-    queue: VecDeque<(String, String, String, u32)>,
+    /// Work at depth `level`, which the workers are draining now.
+    queue: VecDeque<Work>,
+    /// Work found for depth `level + 1`, started once `queue` is drained and
+    /// no worker is busy. Walking one depth at a time means a package is
+    /// always first reached by its shortest path, as in a sequential BFS, so
+    /// `--max-depth` cuts the graph in the same place however the workers
+    /// interleave.
+    next: VecDeque<Work>,
+    level: u32,
     scheduled: HashSet<(String, String, String)>,
     roots_provided: usize,
     roots_unique: usize,
@@ -914,9 +1119,17 @@ fn try_enqueue(
         state.skipped_limit += 1;
         return;
     }
-    state
-        .queue
-        .push_back((g.to_string(), a.to_string(), v.to_string(), depth));
+    let work = Work::Fetch {
+        group: g.to_string(),
+        artifact: a.to_string(),
+        version: v.to_string(),
+        depth,
+    };
+    if depth > state.level {
+        state.next.push_back(work);
+    } else {
+        state.queue.push_back(work);
+    }
 }
 
 fn should_traverse_resolved(resolved: &ResolvedDependency) -> bool {
@@ -2325,6 +2538,7 @@ mod tests {
             http_cache: Some(HttpCache::with_clock(cache_dir, "maven", clock.clone()).unwrap()),
             max_depth: 3,
             max_packages: 5_000,
+            threads: 1,
             graph_uri: None,
         };
         let result = collector.fetch_pom("org.test", "lib", "2.0.0");
@@ -4089,6 +4303,8 @@ mod tests {
     fn test_try_enqueue_respects_depth_limit() {
         let mut state = TraversalState {
             queue: VecDeque::new(),
+            next: VecDeque::new(),
+            level: 0,
             scheduled: HashSet::new(),
             roots_provided: 0,
             roots_unique: 0,
@@ -4106,9 +4322,9 @@ mod tests {
             skipped_limit: 0,
         };
         try_enqueue(&mut state, "g", "a", "1.0", 1, 1, 100);
-        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue.len() + state.next.len(), 1);
         try_enqueue(&mut state, "g", "b", "1.0", 2, 1, 100);
-        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue.len() + state.next.len(), 1);
         assert_eq!(state.skipped_depth, 1);
     }
 
@@ -4116,6 +4332,8 @@ mod tests {
     fn test_try_enqueue_deduplicates() {
         let mut state = TraversalState {
             queue: VecDeque::new(),
+            next: VecDeque::new(),
+            level: 0,
             scheduled: HashSet::new(),
             roots_provided: 0,
             roots_unique: 0,
@@ -4134,7 +4352,7 @@ mod tests {
         };
         try_enqueue(&mut state, "g", "a", "1.0", 0, 3, 100);
         try_enqueue(&mut state, "g", "a", "1.0", 0, 3, 100);
-        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue.len() + state.next.len(), 1);
         assert_eq!(state.scheduled.len(), 1);
     }
 
@@ -4142,6 +4360,8 @@ mod tests {
     fn test_try_enqueue_respects_max_packages() {
         let mut state = TraversalState {
             queue: VecDeque::new(),
+            next: VecDeque::new(),
+            level: 0,
             scheduled: HashSet::new(),
             roots_provided: 0,
             roots_unique: 0,
@@ -4160,9 +4380,9 @@ mod tests {
         };
         try_enqueue(&mut state, "g", "a", "1.0", 0, 3, 2);
         try_enqueue(&mut state, "g", "b", "1.0", 0, 3, 2);
-        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.queue.len() + state.next.len(), 2);
         try_enqueue(&mut state, "g", "c", "1.0", 0, 3, 2);
-        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.queue.len() + state.next.len(), 2);
         assert_eq!(state.skipped_limit, 1);
     }
 
@@ -4170,6 +4390,8 @@ mod tests {
     fn test_max_depth_zero_is_seed_only() {
         let mut state = TraversalState {
             queue: VecDeque::new(),
+            next: VecDeque::new(),
+            level: 0,
             scheduled: HashSet::new(),
             roots_provided: 0,
             roots_unique: 0,
@@ -4187,9 +4409,9 @@ mod tests {
             skipped_limit: 0,
         };
         try_enqueue(&mut state, "g", "a", "1.0", 0, 0, 100);
-        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue.len() + state.next.len(), 1);
         try_enqueue(&mut state, "g", "b", "1.0", 1, 0, 100);
-        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue.len() + state.next.len(), 1);
         assert_eq!(state.skipped_depth, 1);
     }
 
@@ -4197,6 +4419,8 @@ mod tests {
     fn test_cycle_detection_via_scheduled_set() {
         let mut state = TraversalState {
             queue: VecDeque::new(),
+            next: VecDeque::new(),
+            level: 0,
             scheduled: HashSet::new(),
             roots_provided: 0,
             roots_unique: 0,
@@ -4216,7 +4440,7 @@ mod tests {
         try_enqueue(&mut state, "g", "A", "1.0", 0, 3, 100);
         try_enqueue(&mut state, "g", "B", "1.0", 1, 3, 100);
         try_enqueue(&mut state, "g", "A", "1.0", 2, 3, 100);
-        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.queue.len() + state.next.len(), 2);
         assert_eq!(state.scheduled.len(), 2);
     }
 
@@ -4224,6 +4448,8 @@ mod tests {
     fn test_dense_fan_out_bounded() {
         let mut state = TraversalState {
             queue: VecDeque::new(),
+            next: VecDeque::new(),
+            level: 0,
             scheduled: HashSet::new(),
             roots_provided: 0,
             roots_unique: 0,
@@ -4591,7 +4817,9 @@ mod tests {
 
     #[test]
     fn test_recursive_max_packages_skips_remaining_roots() {
-        // Finding 5: 10 roots, max_packages=2 → skipped count should be 8
+        // Finding 5: 10 roots, max_packages=2 → skipped count should be 8.
+        // Roots resolve in parallel, so which two win the slots is not
+        // fixed: every root's POM is mocked, and only the count is checked.
         let mut server = mockito::Server::new();
         let _s = server
             .mock(
@@ -4601,7 +4829,7 @@ mod tests {
             .with_status(200)
             .with_body(make_metadata_xml("1.0"))
             .create();
-        for i in 0..2 {
+        for i in 0..10 {
             let art = format!("a{}", i);
             server
                 .mock(
@@ -5212,5 +5440,139 @@ mod tests {
             assert!(matches!(err, FetchError::NotFound { .. }), "got: {}", err);
         }
         missing.assert();
+    }
+
+    // ── Parallel workers ──────────────────────────────────────────────
+
+    #[test]
+    fn parallel_walk_matches_a_single_worker() {
+        // Five roots over a shared diamond: r* -> mid -> {left, right} -> leaf,
+        // plus a cycle back to mid, and one pinned root.
+        let mut server = mockito::Server::new();
+        let _meta = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"maven-metadata\.xml$".into()),
+            )
+            .with_status(200)
+            .with_body(make_metadata_xml("1.0"))
+            .create();
+        type Dep<'a> = (&'a str, &'a str, &'a str, &'a str, bool);
+        let poms: Vec<(&str, Vec<Dep>)> = vec![
+            ("r0", vec![("org.p", "mid", "1.0", "compile", false)]),
+            ("r1", vec![("org.p", "mid", "1.0", "compile", false)]),
+            ("r2", vec![("org.p", "left", "1.0", "runtime", false)]),
+            ("r3", vec![("org.p", "right", "1.0", "compile", false)]),
+            ("r4", vec![("org.p", "mid", "1.0", "test", false)]),
+            (
+                "mid",
+                vec![
+                    ("org.p", "left", "1.0", "compile", false),
+                    ("org.p", "right", "1.0", "compile", false),
+                ],
+            ),
+            ("left", vec![("org.p", "leaf", "1.0", "compile", false)]),
+            (
+                "right",
+                vec![
+                    ("org.p", "leaf", "1.0", "compile", false),
+                    ("org.p", "mid", "1.0", "compile", false),
+                ],
+            ),
+            ("leaf", vec![]),
+        ];
+        for (art, deps) in &poms {
+            server
+                .mock(
+                    "GET",
+                    format!("/maven2/org/p/{a}/1.0/{a}-1.0.pom", a = art).as_str(),
+                )
+                .with_status(200)
+                .with_body(make_pom_xml("org.p", art, "1.0", deps))
+                .create();
+        }
+
+        let run = |threads: usize| {
+            let mut collector =
+                MavenCollector::new(format!("{}/maven2", server.url())).with_threads(threads);
+            // The mock server is not a paced-at-zero host; unpace it like
+            // Maven Central so the test measures the workers, not the limiter.
+            collector.transport = HttpTransport::new()
+                .with_limiter(crate::http_transport::HostLimiter::new(Duration::ZERO));
+            let mut seeds: Vec<_> = (0..5)
+                .map(|i| MavenSeed::unpinned("org.p", format!("r{}", i)))
+                .collect();
+            seeds.push(MavenSeed::pinned("org.p", "leaf", "1.0"));
+            let out = NamedTempFile::new().unwrap();
+            let counts = collector
+                .collect_recursive(seeds, out.path().to_str().unwrap())
+                .unwrap();
+            let mut lines: Vec<String> = std::fs::read_to_string(out.path())
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            lines.sort();
+            (counts, lines)
+        };
+
+        let (single_counts, single) = run(1);
+        assert_eq!(single_counts.0, 9, "five roots, mid, left, right, leaf");
+        for _ in 0..5 {
+            let (counts, lines) = run(8);
+            assert_eq!(counts, single_counts);
+            assert_eq!(lines, single, "parallel output must match one worker");
+        }
+    }
+
+    #[test]
+    fn a_package_keeps_its_shortest_depth_whatever_the_worker_timing() {
+        // b is one hop from r1 but two from r0 (via a). With max_depth 2, c
+        // (one past b) is in range only if b is taken at depth 1. Workers
+        // finishing in any order must not let the longer path claim b first.
+        let mut server = mockito::Server::new();
+        let _meta = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"maven-metadata\.xml$".into()),
+            )
+            .with_status(200)
+            .with_body(make_metadata_xml("1.0"))
+            .create();
+        type Dep<'a> = (&'a str, &'a str, &'a str, &'a str, bool);
+        let poms: Vec<(&str, Vec<Dep>)> = vec![
+            ("r0", vec![("org.s", "a", "1.0", "compile", false)]),
+            ("r1", vec![("org.s", "b", "1.0", "compile", false)]),
+            ("a", vec![("org.s", "b", "1.0", "compile", false)]),
+            ("b", vec![("org.s", "c", "1.0", "compile", false)]),
+            ("c", vec![]),
+        ];
+        for (art, deps) in &poms {
+            server
+                .mock(
+                    "GET",
+                    format!("/maven2/org/s/{a}/1.0/{a}-1.0.pom", a = art).as_str(),
+                )
+                .with_status(200)
+                .with_body(make_pom_xml("org.s", art, "1.0", deps))
+                .create();
+        }
+
+        for _ in 0..20 {
+            let mut collector =
+                MavenCollector::new(format!("{}/maven2", server.url())).with_threads(8);
+            collector.transport = HttpTransport::new()
+                .with_limiter(crate::http_transport::HostLimiter::new(Duration::ZERO));
+            collector.max_depth = 2;
+            let seeds = vec![
+                MavenSeed::unpinned("org.s", "r0"),
+                MavenSeed::unpinned("org.s", "r1"),
+            ];
+            let out = NamedTempFile::new().unwrap();
+            let (packages, _) = collector
+                .collect_recursive(seeds, out.path().to_str().unwrap())
+                .unwrap();
+            assert_eq!(packages, 5, "r0, r1, a, b and c -- c via b at depth 1");
+        }
     }
 }

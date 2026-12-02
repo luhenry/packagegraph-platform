@@ -714,6 +714,10 @@ enum Commands {
         /// Maximum total packages to schedule for fetching
         #[arg(long, default_value = "5000")]
         max_packages: usize,
+
+        /// Number of roots resolved and POMs fetched in parallel
+        #[arg(long, default_value_t = pg_collect::maven::DEFAULT_FETCH_THREADS)]
+        threads: usize,
     },
 
     /// Collect CPAN distributions from MetaCPAN
@@ -2571,6 +2575,7 @@ fn main() {
             cache_refresh: _,
             max_depth,
             max_packages,
+            threads,
         } => {
             eprintln!("=== PackageGraph Maven Collector ===");
             eprintln!("Output: {}", output);
@@ -2607,7 +2612,9 @@ fn main() {
                 if let Some(cache) = http_cache {
                     collector.set_cache(cache);
                 }
-                let mut collector = collector.with_graph(graph_uri.clone());
+                let mut collector = collector
+                    .with_graph(graph_uri.clone())
+                    .with_threads(threads);
                 collector.max_depth = max_depth;
                 collector.max_packages = max_packages;
 
